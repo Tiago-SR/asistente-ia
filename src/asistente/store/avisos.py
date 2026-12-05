@@ -17,6 +17,10 @@ _CONSUMEN = ("enviando", "enviado", "incierto")  # los que cuentan para el espac
 ERROR_MAX = 200
 
 
+def _de(sistema_id: str | list[str]):
+    return Aviso.sistema_id.in_(sistema_id) if isinstance(sistema_id, list) else Aviso.sistema_id == sistema_id
+
+
 class AvisosSql:
     def __init__(self, sesiones: async_sessionmaker[AsyncSession]) -> None:
         self._sesiones = sesiones
@@ -81,20 +85,21 @@ class AvisosSql:
             await s.execute(update(Aviso).where(Aviso.id == aviso_id, Aviso.estado == "pendiente").values(
                 proximo_intento=proximo, actualizado_en=func.now()))
 
-    async def ultimo_envio(self, sistema_id: str) -> datetime | None:
+    async def ultimo_envio(self, sistema_id: str | list[str]) -> datetime | None:
+        """Del sistema o, con una lista, de todos los sistemas de una sesión compartida (el espaciado es del número)."""
         async with self._sesiones() as s:
             return (await s.execute(select(func.max(Aviso.enviado_en)).where(
-                Aviso.sistema_id == sistema_id, Aviso.estado.in_(_CONSUMEN)))).scalar_one()
+                _de(sistema_id), Aviso.estado.in_(_CONSUMEN)))).scalar_one()
 
     async def ultimo_envio_a(self, sistema_id: str, wa_id: str) -> datetime | None:
         async with self._sesiones() as s:
             return (await s.execute(select(func.max(Aviso.enviado_en)).where(
                 Aviso.sistema_id == sistema_id, Aviso.wa_id == wa_id, Aviso.estado.in_(_CONSUMEN)))).scalar_one()
 
-    async def enviados_24h(self, sistema_id: str, wa_id: str | None = None) -> int:
+    async def enviados_24h(self, sistema_id: str | list[str], wa_id: str | None = None) -> int:
         desde = datetime.now(UTC) - timedelta(hours=24)
         async with self._sesiones() as s:
-            q = select(func.count()).where(Aviso.sistema_id == sistema_id, Aviso.estado.in_(_CONSUMEN),
+            q = select(func.count()).where(_de(sistema_id), Aviso.estado.in_(_CONSUMEN),
                                            Aviso.enviado_en > desde)
             if wa_id is not None:
                 q = q.where(Aviso.wa_id == wa_id)

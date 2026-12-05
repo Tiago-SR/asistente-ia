@@ -23,6 +23,7 @@ from sqlalchemy.exc import DBAPIError
 
 from asistente import precios
 from asistente.api.canal import canal_de
+from asistente.api.canal_flujo import prefijo_de
 from asistente.api.deps import servicios
 from asistente.api.errores import ErrorApi
 from asistente.core.canales.base import MOTIVOS_FALLO, ErrorCanal
@@ -357,6 +358,34 @@ def _verificar_adjuntos(config: dict, svc: Servicios) -> None:
             raise ErrorApi(422, f"adjuntos_{campo}_sobre_el_techo")
 
 
+def _verificar_sesion(sistema_id: object, config: dict, svc: Servicios) -> None:
+    """Sesión OpenWA compartida (`whatsapp/openwa-sesion-compartida-plan.md`), con un error claro al guardar. El
+    registro lo vuelve a validar al cargar (y entonces descarta al invitado, nunca al dueño)."""
+    canal = config.get("canal_mensajeria")
+    canal = canal if isinstance(canal, dict) else {}
+    openwa = canal.get("proveedor") == "openwa"
+    prefijo, dueno = canal.get("prefijo"), canal.get("sesion_de")
+    invitados = svc.registro.invitados(sistema_id) if isinstance(sistema_id, str) else ()
+    if invitados:
+        # Dueño con invitados: no puede soltar la sesión ni quedarse sin prefijo (cortaría a todos).
+        if not openwa or dueno or not prefijo:
+            raise ErrorApi(409, "sesion_con_invitados", datos={"invitados": list(invitados)})
+        if any(prefijo_de(svc.registro.obtener(i)) == prefijo for i in invitados):
+            raise ErrorApi(409, "prefijo_repetido")
+    if not (openwa and dueno):
+        return
+    sesion = svc.registro.sesion_owa(dueno)
+    if dueno == sistema_id or sesion is None:
+        raise ErrorApi(422, "sesion_inexistente")
+    if not sesion.prefijo:
+        raise ErrorApi(422, "dueno_sin_prefijo")
+    if not prefijo:
+        raise ErrorApi(422, "prefijo_obligatorio")
+    otros = [prefijo_de(svc.registro.obtener(i)) for i in svc.registro.invitados(dueno) if i != sistema_id]
+    if prefijo == sesion.prefijo or prefijo in otros:
+        raise ErrorApi(409, "prefijo_repetido")
+
+
 async def _verificar_destinos(config: dict, svc: Servicios) -> None:
     """Rechaza al guardar una URL que el servicio no podría usar (loopback, red privada o metadatos que no figuren
     en ASISTENTE_HOSTS_INTERNOS_PERMITIDOS) para dar un error claro. No es el control: ese ocurre al conectar
@@ -400,6 +429,7 @@ async def crear_sistema(request: Request, datos: _Crear,
     assert svc.sesiones is not None
     _verificar_adjuntos(datos.config, svc)
     await _verificar_destinos(datos.config, svc)
+    _verificar_sesion(datos.config.get("id"), datos.config, svc)
     try:
         r = await escritura.crear_sistema(svc.sesiones, datos.config, por=a.nombre, ip=_ip(request))
     except ErrorEscritura as e:
@@ -416,7 +446,10 @@ async def sistema(sistema_id: str, svc: Servicios = _LEER) -> dict:
     except ErrorEscritura as e:
         raise _fallo(e) from None
     return {**vista, "activo": svc.registro.obtener(sistema_id) is not None,
-            "error": svc.registro.errores.get(sistema_id)}
+            "error": svc.registro.errores.get(sistema_id),
+            # Sesión OpenWA compartida: a qué sesiones puede unirse y quiénes usan la suya.
+            "sesiones_openwa": [x for x in svc.registro.sesiones_openwa() if x["id"] != sistema_id],
+            "invitados": list(svc.registro.invitados(sistema_id))}
 
 
 @router.put("/sistemas/{sistema_id}")
@@ -426,6 +459,7 @@ async def actualizar_sistema(sistema_id: str, datos: _Actualizar, request: Reque
     assert svc.sesiones is not None
     _verificar_adjuntos(datos.config, svc)
     await _verificar_destinos(datos.config, svc)
+    _verificar_sesion(sistema_id, datos.config, svc)
     try:
         r = await escritura.actualizar_sistema(
             svc.sesiones, svc.cifrador, sistema_id, datos.config, datos.version,

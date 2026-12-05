@@ -18,6 +18,13 @@ Requisitos para que funcione: el sistema tiene el canal **OpenWA** configurado (
 texto libre falla de forma asíncrona, así que no se admite) y el operador habilitó `avisos` en el registro del asistente
 (apagado por defecto) y cargó el token de avisos.
 
+**Número compartido** (`CANAL_WHATSAPP.md` §10.3): si la sesión de OpenWA la usan varios sistemas, el espaciado, el
+tope por número y un tope total de la sesión se cuentan sobre **todos** sus sistemas (un aviso puede quedar más tiempo
+`pendiente`); un aviso **espera** mientras el usuario conversa con otro sistema (actividad en los últimos 15 min); el
+texto sale con `*[Nombre del sistema]*` delante si el número está en varios sistemas; y, una vez enviado, el sistema del
+aviso pasa a ser el activo del número, así que la respuesta del usuario le llega a él. El `429` y el `422` siguen siendo
+por sistema.
+
 ## 1. Endpoints (los implementa el asistente)
 
 | Endpoint | Quién lo llama | Credencial |

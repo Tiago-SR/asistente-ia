@@ -5,6 +5,7 @@ con el token de canal y valida ese JWT como cualquier otro. Sin vínculo, o ante
 número recibe silencio."""
 
 import asyncio
+import contextlib
 import hashlib
 import hmac
 import logging
@@ -46,6 +47,7 @@ MAX_RESPUESTA = 4096  # tope de un mensaje de texto de WhatsApp
 _VINCULAR = re.compile(r"^\s*vincular\s+([A-Za-z0-9-]{4,40})\s*$", re.IGNORECASE)
 _BOTON = re.compile(r"^(ok|no):([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}):([0-9a-f]{16})$")
 _OPCION = re.compile(r"^\s*([12])\s*$")  # 1 = confirmar, 2 = cancelar (canales sin botones)
+_CAMBIAR = re.compile(r"^\s*cambiar(?:\s+([A-Za-z]{2,8}))?\s*$", re.IGNORECASE)  # sesión compartida
 VENCIDA = "Esa propuesta ya no está vigente. Pedímela de nuevo si todavía la querés."
 NO_CONFIRMADA = "No pude confirmar la acción. No se guardó nada."
 _NS = uuid.UUID("6f1f5f0e-7d52-4d0e-9c4f-2a1f0a7c9b11")
@@ -83,18 +85,22 @@ async def _pedir(svc: Servicios, sistema_id: str, ruta: str, cuerpo: dict) -> di
     raise _SistemaRechaza(r.status_code == 404)
 
 
-async def procesar(svc: Servicios, sistema_id: str, canal: Canal, m: Entrante) -> None:
-    if svc.canal_vinculos is None or not await _cupo(svc, sistema_id, m.contacto, "entrada", 20, 300, 600, 10000):
+async def procesar(svc: Servicios, sistema_id: str, canal: Canal, m: Entrante, *, sesion: str | None = None) -> None:
+    """Un mensaje para `sistema_id`. Con `sesion` lo llama `enrutar` (sesión OpenWA compartida): la entrada ya se contó
+    con la clave de la sesión y el candado del número ya está tomado; el cupo de vincular también es de la sesión, así
+    que alternar prefijos no multiplica los intentos."""
+    if svc.canal_vinculos is None or (
+            sesion is None and not await _cupo(svc, sistema_id, m.contacto, "entrada", 20, 300, 600, 10000)):
         return
     canal = _Registrando(canal, svc, sistema_id)
     try:
         cod = _VINCULAR.match(m.texto or "") if m.tipo == "texto" else None
         if cod:
-            if not await _cupo(svc, sistema_id, m.contacto, "vincular", 3, 10, 30, 200):
+            if not await _cupo(svc, sesion or sistema_id, m.contacto, "vincular", 3, 10, 30, 200):
                 return  # silencio, igual que con un código inválido
             await _vincular(svc, sistema_id, canal, m, cod.group(1))
         elif await svc.canal_vinculos.activo(sistema_id, m.contacto):
-            async with candado(sistema_id, m.contacto):
+            async with contextlib.nullcontext() if sesion else candado(sistema_id, m.contacto):
                 if m.tipo == "boton":
                     await _boton(svc, sistema_id, canal, m)
                 elif not (not canal.tiene_botones and m.tipo == "texto" and (c := _OPCION.match(m.texto or ""))
@@ -105,6 +111,73 @@ async def procesar(svc: Servicios, sistema_id: str, canal: Canal, m: Entrante) -
         log.warning("canal %s: no se pudo enviar (%s)", sistema_id, e.codigo)
     except Exception:
         log.exception("canal %s: error procesando %s", sistema_id, m.id)
+
+
+def prefijo_de(sistema) -> str | None:
+    """Prefijo de vinculación del sistema (sesión OpenWA compartida)."""
+    return getattr(sistema.canal_mensajeria, "prefijo", None) if sistema is not None else None
+
+
+async def enrutar(svc: Servicios, sesion: str, canal: Canal, m: Entrante) -> None:
+    """Entrada de una sesión OpenWA compartida (`whatsapp/openwa-sesion-compartida-plan.md`). `sesion` es el id del
+    dueño: con él se cuentan la entrada y el cupo de vincular, y se toma el candado del número (lo mismo que hoy para
+    el dueño). Decide UN destino por mensaje:
+    - `VINCULAR <PREFIJO>-…` va solo al sistema de ese prefijo; sin prefijo conocido, silencio y ninguna llamada (el
+      código nunca se reparte: revelaría el número a un sistema ajeno y multiplicaría la fuerza bruta);
+    - lo demás va al sistema activo del número (último elegido); con 2+ vínculos, `CAMBIAR <PREFIJO>` lo cambia y cada
+      respuesta lleva el nombre del sistema. Solo cuentan los sistemas habilitados."""
+    if svc.canal_vinculos is None or not await _cupo(svc, sesion, m.contacto, "entrada", 20, 300, 600, 10000):
+        return
+    miembros = {s.id: s for s in svc.registro.miembros(sesion)}
+    try:
+        async with candado(sesion, m.contacto):
+            cod = _VINCULAR.match(m.texto or "") if m.tipo == "texto" else None
+            if cod:
+                prefijo = cod.group(1).split("-", 1)[0].upper() if "-" in cod.group(1) else ""
+                destino = next((i for i, s in miembros.items() if prefijo_de(s) == prefijo), None)
+                if destino is not None:
+                    await procesar(svc, destino, canal, m, sesion=sesion)
+                return
+            activos = await svc.canal_vinculos.activos_de(m.contacto, list(miembros))
+            if not activos:
+                return  # sin vínculo en ningún sistema de la sesión: silencio
+            if len(activos) > 1 and m.tipo == "texto" and (c := _CAMBIAR.match(m.texto or "")):
+                await _cambiar(svc, sesion, canal, m, [miembros[v.sistema_id] for v in activos], c[1])
+                return
+            destino = miembros[activos[0].sistema_id]
+            salida = ConNombre(canal, destino.nombre) if len(activos) > 1 else canal
+            await procesar(svc, destino.id, salida, m, sesion=sesion)
+    except ErrorCanal as e:
+        log.warning("canal %s: no se pudo enviar (%s)", sesion, e.codigo)
+    except Exception:
+        log.exception("canal %s: error enrutando %s", sesion, m.id)
+
+
+async def _cambiar(svc: Servicios, sesion: str, canal: Canal, m: Entrante, sistemas: list, pedido: str | None) -> None:
+    """`CAMBIAR [PREFIJO]` con el número vinculado a 2+ sistemas. Solo nombra sistemas de ESTE número."""
+    canal = _Registrando(canal, svc, sesion)
+    elegido = next((s for s in sistemas if pedido and prefijo_de(s) == pedido.upper()), None)
+    if elegido is not None:
+        await svc.canal_vinculos.elegir(elegido.id, m.contacto)
+        await canal.enviar_texto(m.contacto, f"Listo, ahora hablás con *{elegido.nombre}*.")
+        return
+    actual, otros = sistemas[0], sistemas[1:]
+    lineas = [f"Ahora hablás con *{actual.nombre}*.", "Para hablar con otro, escribí:",
+              *(f"CAMBIAR {prefijo_de(s)} ({s.nombre})" for s in otros)]
+    await canal.enviar_texto(m.contacto, "\n".join(lineas)[:MAX_RESPUESTA])
+
+
+class ConNombre:
+    """Con el número vinculado a 2+ sistemas de la sesión, cada texto dice de qué sistema es."""
+
+    def __init__(self, canal: Canal, nombre: str) -> None:
+        self._canal, self._nombre = canal, nombre
+
+    async def enviar_texto(self, contacto: str, texto: str) -> str:
+        return await self._canal.enviar_texto(contacto, f"*[{self._nombre}]*\n{texto}"[:MAX_RESPUESTA])
+
+    def __getattr__(self, nombre: str):
+        return getattr(self._canal, nombre)
 
 
 async def _cupo(svc: Servicios, sistema_id: str, contacto: str, clave: str, por_min: int, por_dia: int,
@@ -190,7 +263,11 @@ def _boton_id(clave: str, decision: str, accion_id: str, contacto: str) -> str:
 
 
 def _clave(svc: Servicios, sistema_id: str) -> str | None:
-    """Con qué se firman las confirmaciones: el secreto de la App (Meta) o el del webhook (OpenWA)."""
+    """Con qué se firman las confirmaciones: el secreto de la App (Meta) o el del webhook (OpenWA). Un invitado de una
+    sesión OpenWA no tiene secretos `owa_*`: usa los de la sesión de su dueño."""
+    dueno = getattr(getattr(svc.registro.obtener(sistema_id), "canal_mensajeria", None), "sesion_de", None)
+    if dueno:
+        return svc.registro.secreto_sesion(dueno, "owa_webhook_secret")
     return svc.registro.secreto(sistema_id, "wa_app_secret") or svc.registro.secreto(sistema_id, "owa_webhook_secret")
 
 
@@ -319,7 +396,8 @@ def _acuse(nombre: str | None, zona: str | None, saludar: bool) -> str:
         return frase
     hora = datetime.now(ZoneInfo(zona_h.resolver(zona))).hour
     saludo = "Buen día" if 6 <= hora < 12 else "Buenas tardes" if 12 <= hora < 20 else "Buenas noches"
-    primero = (nombre or "").split()[:1]
+    # Algunos sistemas ponen el correo en el claim `nombre`: «Buenas tardes, ana@x.com» suena a robot. Sin nombre, mejor.
+    primero = [p for p in (nombre or "").split()[:1] if "@" not in p]
     return f"{saludo}{', ' + primero[0] if primero else ''}. {frase}"
 
 

@@ -358,6 +358,7 @@ class CanalVinculo(Base):
     """Contacto vinculado en un sistema; la identidad del usuario la resuelve el sistema anfitrión."""
 
     __tablename__ = "canal_vinculos"
+    __table_args__ = (Index("ix_canal_vinculos_contacto", "contacto"),)  # vínculos de un número en la sesión
 
     sistema_id: Mapped[str] = mapped_column(String(64), primary_key=True)
     contacto: Mapped[str] = mapped_column(String(32), primary_key=True)  # sin «+»
@@ -367,6 +368,9 @@ class CanalVinculo(Base):
     usuario_ref: Mapped[str | None] = mapped_column(String(256))
     creado_en: Mapped[datetime] = mapped_column(_ahora(), server_default=func.now())
     ultimo_uso: Mapped[datetime] = mapped_column(_ahora(), server_default=func.now())
+    # Sesión OpenWA compartida: cuándo el número eligió este sistema (vincular, CAMBIAR o un aviso enviado). El activo
+    # es el de valor más alto. Aparte de `ultimo_uso` para que un aviso no alargue la vigencia del vínculo (AVI-16).
+    elegido_en: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 class Aviso(Base):

@@ -616,6 +616,8 @@ def test_acuse_varia_y_saluda_solo_tras_una_pausa():
     con = _acuse("Ana María", "UTC", True)
     assert con.startswith(("Buen día, Ana.", "Buenas tardes, Ana.", "Buenas noches, Ana.")) and con.split(". ", 1)[1] in ACUSES
     assert _acuse(None, None, True).split(". ", 1)[0] in ("Buen día", "Buenas tardes", "Buenas noches")
+    # Un correo en el claim `nombre` no se usa para saludar.
+    assert _acuse("ana@ejemplo.com", None, True).split(". ", 1)[0] in ("Buen día", "Buenas tardes", "Buenas noches")
 
 
 async def test_lecturas_bloqueadas_no_se_ofrecen_por_el_canal():

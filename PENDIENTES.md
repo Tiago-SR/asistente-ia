@@ -75,6 +75,30 @@ Se retoma con el panel cerrado (ya lo está). Objetivo: app instalable de escrit
 
 ## Panel de administración
 
-Sin pendientes de implementación (roles, retención de `admin_auditoria` y cambio de contraseña propia están hechos).
+- **Grupos de sistemas (idea, 2026-12-05; consultar al `asesor` antes).** Hay 15 sistemas y 14 son instancias de SGAgro:
+  mismo código y mismo manifiesto (13 tools), solo cambian `id`, `nombre`, `base_url` (`https://<cliente>.sgagro.uy/public`),
+  orígenes y secretos. Hoy cada cambio común (LLM, funciones, acciones, tools por WhatsApp, avisos, zona horaria,
+  `prompt_dominio`, sesión OpenWA compartida) se repite a mano 11–14 veces y es fácil que las instancias diverjan.
+  - **Qué se quiere:** agrupar sistemas (p. ej. grupo `sgagro`) y configurar en grupo: ver el grupo, aplicar un cambio a
+    todos sus miembros, habilitar o deshabilitar en bloque, releer manifiestos en bloque, crear una instancia nueva desde
+    el grupo pidiendo solo `id`, `nombre`, `base_url` y secretos.
+  - **Opción A, acción masiva (más simple, primero):** un grupo es solo una etiqueta (`sistema.grupo`). El panel permite
+    elegir campos y aplicarlos a todos los miembros, o a los seleccionados, como N guardados normales: misma validación,
+    misma auditoría por sistema, concurrencia optimista por `version`, informe de cuáles fallaron. No cambia cómo se
+    resuelve la config en runtime.
+  - **Opción B, herencia:** el grupo tiene una config base y cada sistema guarda solo sus diferencias. Así las instancias
+    no divergen, pero hay que resolver la config efectiva al cargar el registro, mostrar en el panel qué es heredado y qué
+    es propio, y decidir qué pasa con `exportar-yaml` e `importar-yaml`. Más cara; hacerla solo si A no alcanza.
+  - **Lo que nunca se comparte:** los secretos (`auth_hs256` o la clave pública, `token_manifiesto`, `token_canal`,
+    `token_avisos`). Son por instancia, para aislar a los clientes. Tampoco el prefijo de vinculación, que es único por
+    instancia (`whatsapp/openwa-sesion-compartida-plan.md`). Una acción masiva puede *pedir* cargar un secreto en cada
+    miembro, pero cada uno con su propio valor.
+  - **Relación con OpenWA:** sumar las instancias de SGAgro como invitados de la sesión de `fiscalst` es el primer caso de
+    uso (prefijo, `sesion_de`, tools por WhatsApp y avisos en 11 sistemas). Patrinal se hace a mano; conviene tener la
+    opción A antes de sumar el resto.
+  - **Extras:** en la lista de Sistemas, filtrar y agrupar por grupo, y mostrar las diferencias de cada miembro respecto
+    al resto del grupo (detectar instancias que divergieron). Métricas por grupo.
+
+Sin otros pendientes de implementación (roles, retención de `admin_auditoria` y cambio de contraseña propia están hechos).
 Menores: e2e de sistemas/login/cuenta (solo existe `tests_e2e/panel-metricas.e2e.js`); la Fase 4 (métricas) no tuvo
 prueba manual con datos reales ni evals.

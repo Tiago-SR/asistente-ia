@@ -10,6 +10,7 @@ Configuración por variables de entorno:
   MOCK_AUDIENCIA          claim `aud`                             [asistente]
   MOCK_TOKEN_MANIFIESTO   credencial para leer el manifiesto      [manifiesto-mock-a]
   MOCK_TOKEN_CANAL        token de canal (/asistente/canal/*)      [canal-mock-a]
+  MOCK_PREFIJO            prefijo del código de vinculación        [3 primeras letras del id]
   MOCK_XSS                si tiene valor, añade la tool `probar_xss` con HTML en descripciones
   MOCK_DEFECTO            rompe una regla del contrato a propósito, para probar el
                           verificador (herramientas/verificar_sistema.py). Ver DEFECTOS.
@@ -40,6 +41,7 @@ SECRETO = os.getenv("MOCK_SECRETO", "secreto-mock-a")
 AUDIENCIA = os.getenv("MOCK_AUDIENCIA", "asistente")
 TOKEN_MANIFIESTO = os.getenv("MOCK_TOKEN_MANIFIESTO", "manifiesto-mock-a")
 TOKEN_CANAL = os.getenv("MOCK_TOKEN_CANAL", "canal-mock-a")
+PREFIJO = os.getenv("MOCK_PREFIJO", ID[:3].upper())
 VIDA_TOKEN_S = 600
 VIDA_TOKEN_ESCRITURA_S = 60
 SCOPE_L = "asistente:lectura"
@@ -349,7 +351,7 @@ async def canal_codigo(usuario: str) -> dict:
         raise HTTPException(403, "usuario sin acceso al asistente")
     for h in [h for h, c in CODIGOS.items() if c["sub"] == usuario]:
         del CODIGOS[h]
-    codigo = f"{ID[:3].upper()}-" + "".join(secrets.choice(_ALFABETO) for _ in range(8))
+    codigo = f"{PREFIJO}-" + "".join(secrets.choice(_ALFABETO) for _ in range(8))
     exp = int(time.time()) + 600
     CODIGOS[_hash(codigo)] = {"sub": usuario, "exp": exp}
     return {"codigo": codigo, "expira": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(exp))}
@@ -383,7 +385,7 @@ async def canal_token(request: Request, authorization: str | None = Header(defau
     sub = VINCULOS.get(str(cuerpo.get("wa_id", "")))
     if sub is None:
         raise HTTPException(404, "sin vínculo")
-    r = await emitir_token(sub)
+    r = await emitir_token(sub, None, None)  # llamada directa: los Query(...) por defecto no son None
     claims = jwt.decode(r["token"], SECRETO, algorithms=["HS256"], audience=AUDIENCIA)
     token = jwt.encode({**claims, "canal": "whatsapp"}, SECRETO, algorithm="HS256")
     return {"token": token, "expira": r["expira"]}

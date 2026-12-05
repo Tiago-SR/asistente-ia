@@ -75,8 +75,11 @@ Genera un código de **un solo uso** para el usuario autenticado. Respuesta:
 ```
 
 - Formato: `<PREFIJO>-<8 caracteres>` en base32 sin caracteres ambiguos (sin `0 O 1 I L`). El **prefijo** identifica
-  al sistema (p. ej. `FST`) y es opcional: el asistente ya sabe el sistema por la ruta del webhook (`/canal/{sistema_id}/webhook`). Antes se usaba para enrutar el
-  mensaje al sistema correcto.
+  al sistema (p. ej. `FST`, `SGAPAT`): de 2 a 8 letras mayúsculas, lo asigna el operador y debe coincidir con
+  `canal_mensajeria.prefijo` en el asistente. Es **obligatorio** cuando el sistema comparte el número de WhatsApp con
+  otros (sesión OpenWA compartida, §10.3): el asistente envía el código **solo** al sistema de ese prefijo, y un código
+  sin prefijo o con uno desconocido no llega a ningún sistema. Con un número propio, el asistente ya sabe el sistema por
+  la ruta del webhook y el prefijo no se usa para enrutar (conviene emitirlo igual).
 - Vida: 10 minutos. Un código vigente por usuario: pedir otro invalida el anterior.
 - Guárdalo **hasheado**, nunca en claro. Permiso: sólo si el usuario puede usar el asistente (mismo criterio que
   `GET /asistente/token`; si no, `403`).
@@ -251,5 +254,21 @@ saber el sistema:
    en el sistema.
 3. **Cambiar de proveedor** (p. ej. de OpenWA a Meta) **no invalida los vínculos**: son del número, no del proveedor.
    Sólo cambia el número al que el usuario le escribe, y la pantalla de vinculación debe reflejarlo.
-4. **Aviso de riesgo con OpenWA:** al ser no oficial, WhatsApp puede bloquear el número. Si pasa, el canal queda sin
+4. **Número compartido (OpenWA):** varios sistemas pueden usar la misma sesión de OpenWA (§10.3).
+5. **Aviso de riesgo con OpenWA:** al ser no oficial, WhatsApp puede bloquear el número. Si pasa, el canal queda sin
    servicio hasta que el operador lo restablezca; los vínculos siguen vigentes.
+
+### 10.3 Número de WhatsApp compartido (sesión OpenWA de otro sistema)
+
+El operador puede hacer que un sistema use la sesión de OpenWA (el número) de otro, su **dueño**. Para el sistema no
+cambia ningún endpoint; cambia lo que ve el usuario:
+
+- **Prefijo obligatorio y único** en el código de vinculación (§3.1). Un `VINCULAR` sin prefijo conocido no llega a
+  ningún sistema.
+- Un número puede estar vinculado a **varios** sistemas de la misma sesión. Habla con el **sistema activo**: el último
+  que vinculó, que eligió con `CAMBIAR <PREFIJO>` o que le envió un aviso. `CAMBIAR` sin argumento lista los sistemas
+  de ese número.
+- Con dos o más sistemas en el número, cada mensaje sale con `*[Nombre del sistema]*` delante.
+- Un `404` de `/token` desactiva solo el vínculo con ese sistema; el número sigue con los demás.
+- Deshabilitar al dueño no corta a los demás sistemas de la sesión; perder la sesión de OpenWA sí.
+- El sistema nunca se entera de en qué otros sistemas está un número.

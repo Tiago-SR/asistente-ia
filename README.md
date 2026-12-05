@@ -189,6 +189,17 @@ WhatsApp vive en el volumen `openwa-data` (es una credencial: no respaldar sin c
 Los medios llegan en base64 por el webhook solo hasta 1 MiB; por encima, el canal los baja por REST
 (`WEBHOOK_MEDIA_INLINE_MAX_BYTES=0` para no enviarlos nunca).
 
+### Sesión de OpenWA compartida (un número para varios sistemas)
+
+Un sistema puede usar la sesión de OpenWA de otro (su dueño) con `canal_mensajeria: {proveedor: openwa, sesion_de: <dueño>,
+prefijo: SGAPAT}`: sin `base_url`, `session_id` ni secretos `owa_*`, solo su `token_canal`. El dueño necesita `prefijo`
+(p. ej. `FST`) y su webhook `/canal/<dueño>/webhook` es la entrada de toda la sesión: `VINCULAR <PREFIJO>-…` va solo al
+sistema de ese prefijo, lo demás al sistema activo del número (último vinculado, `CAMBIAR <PREFIJO>` o aviso enviado), y
+con 2+ sistemas en el número cada mensaje lleva `*[Nombre]*`. Los avisos comparten espaciado y topes de la sesión
+(`tope_avisos_sesion` en el dueño) y esperan si el usuario conversa con otro sistema. Deshabilitar al dueño no corta a sus
+invitados. Diseño, decisiones y pruebas en [`whatsapp/openwa-sesion-compartida-plan.md`](whatsapp/openwa-sesion-compartida-plan.md);
+contrato en `contrato/CANAL_WHATSAPP.md` §10.3. Se configura desde el panel (Canal de mensajería → Sesión de WhatsApp).
+
 ### Avisos salientes del sistema anfitrión (OpenWA)
 
 El sistema puede pedir un aviso por WhatsApp a un usuario ya vinculado: `POST /sistemas/{sistema_id}/avisos` (idempotente por

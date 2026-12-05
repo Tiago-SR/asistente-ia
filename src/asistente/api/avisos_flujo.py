@@ -14,8 +14,9 @@ from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 
 from asistente.api.canal import canal_de
-from asistente.api.canal_flujo import _Registrando, candado, conv_id_de
+from asistente.api.canal_flujo import PAUSA_ACUSE, ConNombre, _Registrando, candado, conv_id_de
 from asistente.core.canales.base import ErrorCanal
+from asistente.core.canales.config import TOPE_AVISOS_SESION
 from asistente.servicios import Servicios
 from asistente.store.models import Aviso
 
@@ -25,6 +26,7 @@ LEASE_S = 120.0  # mucho mayor que el timeout HTTP del canal (20 s + conexión)
 MAX_INTENTOS = 5  # envíos rechazados «de forma segura» antes de dar el aviso por fallido
 BACKOFF_BASE_S = 60.0
 ESPERA_TOPE_S = 15 * 60  # cuánto se pospone un aviso que chocó con el tope diario
+ESPERA_CONVERSACION_S = 5 * 60  # sesión compartida: el usuario está hablando con otro sistema
 SONDEO_S = 5.0
 ETIQUETAS = {"refacturacion_pendiente": "refacturación pendiente", "refacturacion_resultado": "resultado de refacturación"}
 
@@ -71,9 +73,16 @@ async def _enviar(svc: Servicios, a: Aviso, canal) -> None:
         log.warning("avisos %s: %s sin vínculo vigente de ese usuario (destino %s)", sistema_id, a.id_evento, _ult4(a.wa_id))
         await _persistir(svc.avisos.fallido, a.id, "vinculo_no_vigente")
         return
+    sesion = svc.registro.clave_sesion(sistema_id)
     try:
-        async with candado(sistema_id, a.wa_id):
-            mid = await _Registrando(canal, svc, sistema_id).enviar_texto(a.wa_id, a.texto or "")
+        async with candado(sesion, a.wa_id):  # el mismo candado que los turnos de la sesión
+            salida = canal
+            if svc.registro.invitados(sesion):
+                sistema = svc.registro.obtener(sistema_id)
+                miembros = [s.id for s in svc.registro.miembros(sesion)]
+                if sistema is not None and len(await svc.canal_vinculos.activos_de(a.wa_id, miembros)) > 1:
+                    salida = ConNombre(canal, sistema.nombre)
+            mid = await _Registrando(salida, svc, sistema_id).enviar_texto(a.wa_id, a.texto or "")
     except ErrorCanal as e:
         if e.no_enviado and a.intentos < MAX_INTENTOS:
             proximo = min(datetime.now(UTC) + _backoff(a.intentos), a.caduca_en)
@@ -92,7 +101,19 @@ async def _enviar(svc: Servicios, a: Aviso, canal) -> None:
         return
     log.info("avisos %s: enviado %s id=%s destino %s", sistema_id, a.id_evento, mid, _ult4(a.wa_id))
     await _persistir(svc.avisos.enviado, a.id, mid)
+    if svc.registro.invitados(sesion):  # la respuesta del usuario va al sistema del aviso (no toca la vigencia)
+        await _persistir(svc.canal_vinculos.elegir, sistema_id, a.wa_id)
     await _contexto(svc, a)
+
+
+async def _hablando_con_otro(svc: Servicios, sesion: str, a: Aviso) -> bool:
+    """¿El número conversa ahora con otro sistema de la sesión? Un aviso que lo cambiara de sistema haría que su
+    próximo `1`/`2` (pensado para el otro) cayera en este."""
+    activos = await svc.canal_vinculos.activos_de(a.wa_id, [s.id for s in svc.registro.miembros(sesion)])
+    if not activos or activos[0].sistema_id == a.sistema_id:
+        return False
+    uso = activos[0].ultimo_uso
+    return uso is not None and datetime.now(UTC) - uso.astimezone(UTC) < PAUSA_ACUSE
 
 
 async def procesar_uno(svc: Servicios, canal_para: Callable = canal_de) -> bool:
@@ -111,13 +132,25 @@ async def procesar_uno(svc: Servicios, canal_para: Callable = canal_de) -> bool:
                 await _persistir(almacen.fallido, a.id, motivo)
                 return True
             continue
-        ultimo = await almacen.ultimo_envio(a.sistema_id)
+        # Sesión compartida: el espaciado y el tope por número son del número de WhatsApp (todos los sistemas de la
+        # sesión, incluido el dueño aunque esté deshabilitado), más un tope de la sesión. Sin invitados, como siempre.
+        sesion = svc.registro.clave_sesion(a.sistema_id)
+        invitados = svc.registro.invitados(sesion)
+        ids: str | list[str] = [sesion, *invitados] if invitados else a.sistema_id
+        ultimo = await almacen.ultimo_envio(ids)
         if ultimo is not None and (ahora - ultimo).total_seconds() < random.uniform(cfg.pausa_min_s, cfg.pausa_max_s):
-            continue  # espaciado entre envíos del sistema, con jitter
-        if (await almacen.enviados_24h(a.sistema_id, a.wa_id) >= cfg.tope_diario_numero
-                or await almacen.enviados_24h(a.sistema_id) >= cfg.tope_diario_sistema):
+            continue  # espaciado entre envíos, con jitter
+        cfg_sesion = svc.registro.sesion_owa(sesion)
+        tope_sesion = (cfg_sesion.tope_avisos_sesion if cfg_sesion else None) or TOPE_AVISOS_SESION
+        if (await almacen.enviados_24h(ids, a.wa_id) >= cfg.tope_diario_numero
+                or await almacen.enviados_24h(a.sistema_id) >= cfg.tope_diario_sistema
+                or (invitados and await almacen.enviados_24h(ids) >= tope_sesion)):
             await almacen.diferir(a.id, ahora + timedelta(seconds=ESPERA_TOPE_S))
             log.info("avisos %s: tope diario alcanzado, %s queda en espera (destino %s)", a.sistema_id, a.id_evento, _ult4(a.wa_id))
+            continue
+        if invitados and await _hablando_con_otro(svc, sesion, a):
+            await almacen.diferir(a.id, ahora + timedelta(seconds=ESPERA_CONVERSACION_S))
+            log.info("avisos %s: %s espera, el destino %s conversa con otro sistema", a.sistema_id, a.id_evento, _ult4(a.wa_id))
             continue
         reclamado = await almacen.reclamar(a.id, LEASE_S)  # otro worker pudo ganarlo
         if reclamado is None:

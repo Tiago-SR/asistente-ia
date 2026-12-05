@@ -48,6 +48,14 @@ class MensajesCanal:
             return r.rowcount
 
 
+_NUNCA = datetime.min.replace(tzinfo=UTC)
+
+
+def _orden_activo(v: CanalVinculo) -> tuple[datetime, datetime, str]:
+    """El activo es el último elegido; sin elección, el último usado. El id desempata de forma estable."""
+    return (v.elegido_en or _NUNCA, v.ultimo_uso or _NUNCA, v.sistema_id)
+
+
 class VinculosCanal:
     """Qué contactos están vinculados en cada sistema. No es autoritativo (lo es el sistema anfitrión): evita
     consultarle por cada número desconocido y deja pasar solo a quien ya vinculó."""
@@ -62,12 +70,29 @@ class VinculosCanal:
             return bool((await s.execute(q)).scalar())
 
     async def guardar(self, sistema_id: str, contacto: str) -> None:
-        """Alta o re-vinculación: el vínculo empieza de cero (fechas y usuario), el sistema dirá quién es."""
+        """Alta o re-vinculación: el vínculo empieza de cero (fechas y usuario), el sistema dirá quién es. En una
+        sesión compartida, el sistema recién vinculado pasa a ser el activo del número."""
         async with self._sesiones.begin() as s:
-            await s.execute(pg_insert(CanalVinculo).values(sistema_id=sistema_id, contacto=contacto, activo=True)
+            await s.execute(pg_insert(CanalVinculo).values(sistema_id=sistema_id, contacto=contacto, activo=True,
+                                                           elegido_en=func.now())
                             .on_conflict_do_update(index_elements=["sistema_id", "contacto"],
                                                    set_={"activo": True, "ultimo_uso": func.now(),
-                                                         "creado_en": func.now(), "usuario_ref": None}))
+                                                         "creado_en": func.now(), "usuario_ref": None,
+                                                         "elegido_en": func.now()}))
+
+    async def activos_de(self, contacto: str, sistemas: list[str] | tuple[str, ...]) -> list[CanalVinculo]:
+        """Vínculos activos del número entre los sistemas de una sesión, del activo al menos reciente (ver `activo_de`)."""
+        if not sistemas:
+            return []
+        async with self._sesiones() as s:
+            filas = list((await s.execute(select(CanalVinculo).where(
+                CanalVinculo.contacto == contacto, CanalVinculo.sistema_id.in_(list(sistemas)),
+                CanalVinculo.activo.is_(True)))).scalars())
+        return sorted(filas, key=_orden_activo, reverse=True)
+
+    async def elegir(self, sistema_id: str, contacto: str) -> None:
+        """El número pasa a hablar con este sistema (CAMBIAR o aviso enviado). No toca `ultimo_uso` (vigencia)."""
+        await self._poner(sistema_id, contacto, elegido_en=func.now())
 
     async def vigente(self, sistema_id: str, contacto: str, usuario_ref: str) -> bool:
         """¿Hay un vínculo activo de este usuario que el sistema anfitrión aún daría por bueno? Mismos plazos que

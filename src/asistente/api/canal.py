@@ -9,7 +9,7 @@ from datetime import UTC, datetime, timedelta
 from fastapi import APIRouter, BackgroundTasks, Depends, Request
 from fastapi.responses import PlainTextResponse
 
-from asistente.api.canal_flujo import procesar
+from asistente.api.canal_flujo import enrutar, procesar
 from asistente.api.deps import servicios
 from asistente.api.errores import ErrorApi
 from asistente.core import canales
@@ -23,14 +23,33 @@ UMBRAL_FALLIDOS = 5  # envíos fallidos en una hora que se registran como error
 
 
 def canal_de(svc: Servicios, sistema_id: str, *, habilitado: bool = True) -> Canal | None:
+    """El canal con el que el sistema envía. Un invitado de una sesión OpenWA usa la sesión (config y secretos) de su
+    dueño, aunque el dueño esté deshabilitado."""
     s = svc.registro.obtener(sistema_id)
     if s is None or (habilitado and not s.habilitado):
         return None
-    return canales.para(s.canal_mensajeria, lambda c: svc.registro.secreto(sistema_id, c), svc.http)
+    cm = s.canal_mensajeria
+    if cm is not None and getattr(cm, "sesion_de", None):
+        return canal_de_sesion(svc, cm.sesion_de)
+    return canales.para(cm, lambda c: svc.registro.secreto(sistema_id, c), svc.http)
+
+
+def canal_de_sesion(svc: Servicios, dueno: str) -> Canal | None:
+    """La sesión OpenWA propia de `dueno` (habilitado o no), o None si no la tiene o le faltan secretos."""
+    cfg = svc.registro.sesion_owa(dueno)
+    return canales.para(cfg, lambda c: svc.registro.secreto_sesion(dueno, c), svc.http) if cfg else None
 
 
 def _canal(svc: Servicios, sistema_id: str) -> Canal:
-    canal = canal_de(svc, sistema_id)
+    """El canal que entra por `/canal/{sistema_id}/webhook`. Un invitado no tiene webhook propio (la sesión entra por la
+    ruta del dueño); un dueño deshabilitado sigue recibiendo mientras tenga invitados."""
+    s = svc.registro.obtener(sistema_id)
+    if s is not None and getattr(s.canal_mensajeria, "sesion_de", None):
+        canal = None
+    elif s is None and svc.registro.invitados(sistema_id):
+        canal = canal_de_sesion(svc, sistema_id)
+    else:
+        canal = canal_de(svc, sistema_id)
     if canal is None:
         raise ErrorApi(403, "no_autorizado")
     return canal
@@ -66,5 +85,8 @@ async def recibir(sistema_id: str, request: Request, tareas: BackgroundTasks,
     for m in entrantes:
         # Solo metadatos, nunca contenido. Un reenvío (mismo id) no se procesa de nuevo.
         if await svc.canal_mensajes.registrar_entrada(sistema_id, m.id, m.contacto, m.tipo):
-            tareas.add_task(procesar, svc, sistema_id, canal, m)
+            if svc.registro.invitados(sistema_id):  # sesión compartida: decide a qué sistema va
+                tareas.add_task(enrutar, svc, sistema_id, canal, m)
+            else:  # sesión de un solo sistema: el flujo de siempre
+                tareas.add_task(procesar, svc, sistema_id, canal, m)
     return {"ok": True}

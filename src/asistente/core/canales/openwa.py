@@ -13,9 +13,9 @@ from urllib.parse import quote
 
 import httpx
 
-from asistente.core.canales.entorno import marcar_mensaje
 from asistente.core.canales.base import Entrante, ErrorCanal, EstadoEnvio
 from asistente.core.canales.config import SECRETOS_CANAL, CanalOpenWAConfig
+from asistente.core.canales.entorno import marcar_mensaje
 
 MAX_TEXTO = 4096
 _TIPOS = {"text": "texto", "image": "imagen", "document": "documento"}

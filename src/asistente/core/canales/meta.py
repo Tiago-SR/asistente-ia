@@ -10,9 +10,9 @@ from urllib.parse import urlsplit
 
 import httpx
 
-from asistente.core.canales.entorno import marcar_mensaje
 from asistente.core.canales.base import Entrante, ErrorCanal, EstadoEnvio
 from asistente.core.canales.config import SECRETOS_CANAL, CanalMetaConfig
+from asistente.core.canales.entorno import marcar_mensaje
 
 GRAPH = "https://graph.facebook.com"
 _DOMINIOS_META = (".facebook.com", ".fbsbx.com", ".fbcdn.net", ".whatsapp.net")

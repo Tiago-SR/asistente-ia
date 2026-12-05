@@ -51,6 +51,9 @@ export type Vista = {
   activo: boolean
   error: string | null
   aviso?: string
+  // Sesión OpenWA compartida: sesiones propias a las que este sistema puede unirse y quiénes usan la suya.
+  sesiones_openwa?: { id: string; prefijo: string | null; habilitado: boolean }[]
+  invitados?: string[]
 }
 export type Resumen = {
   id: string
@@ -116,6 +119,12 @@ const MENSAJES: Record<string, string> = {
   rango_excedido: 'El rango pedido es demasiado largo para esta consulta.',
   rango_invalido: 'La fecha inicial es posterior a la final.',
   consulta_lenta: 'La consulta tardó demasiado. Pruebe con un rango menor o un solo sistema.',
+  sesion_inexistente: 'Ese sistema no tiene una sesión de OpenWA propia a la que unirse.',
+  dueno_sin_prefijo: 'El dueño de la sesión no tiene prefijo de vinculación: cárguelo primero en él.',
+  prefijo_obligatorio: 'En una sesión compartida el prefijo de vinculación es obligatorio.',
+  prefijo_repetido: 'Ese prefijo ya lo usa otro sistema de la misma sesión.',
+  sesion_con_invitados:
+    'Otros sistemas usan la sesión de OpenWA de este: no se puede quitar el canal, cambiar a otra sesión ni dejarlo sin prefijo.',
 }
 
 export function mensaje(e: unknown): string {
@@ -128,7 +137,9 @@ export function mensaje(e: unknown): string {
       ? ' ' + e.data.mensaje
       : Array.isArray(e.data.faltan)
         ? ' (' + e.data.faltan.join(', ') + ')'
-        : ''
+        : Array.isArray(e.data.invitados)
+          ? ' (' + e.data.invitados.join(', ') + ')'
+          : ''
   return base + extra
 }
 

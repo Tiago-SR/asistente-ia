@@ -141,6 +141,32 @@ export function Sistema({ id, yo, ir }: { id: string; yo: Yo; ir: (r: string) =>
     else c.canal_mensajeria = { ...(c.canal_mensajeria as object | undefined), proveedor: p }
     setConfig(c)
   }
+  // Sesión OpenWA: propia (base_url + session_id) o la de otro sistema (sesion_de), nunca ambas.
+  const sesionDe = String(leer(config, 'canal_mensajeria.sesion_de') ?? '')
+  const invitados = vista.invitados ?? []
+  const elegirSesion = (dueno: string) => {
+    const c = structuredClone(config)
+    const canal = { ...(c.canal_mensajeria as Config) }
+    if (dueno === '') delete canal.sesion_de
+    else {
+      canal.sesion_de = dueno
+      delete canal.base_url
+      delete canal.session_id
+      delete canal.tope_avisos_sesion
+    }
+    c.canal_mensajeria = canal
+    setConfig(c)
+  }
+  const campoPrefijo = () => (
+    <div className="grid gap-2">
+      <Label htmlFor="canal_mensajeria.prefijo">
+        Prefijo de vinculación (2 a 8 letras mayúsculas; obligatorio si la sesión es compartida, único en la sesión)
+      </Label>
+      <Input id="canal_mensajeria.prefijo" disabled={!puede} value={String(leer(config, 'canal_mensajeria.prefijo') ?? '')}
+        placeholder="Ej.: SGAPAT" maxLength={8}
+        onChange={(e) => setConfig(poner(config, 'canal_mensajeria.prefijo', e.target.value.toUpperCase().replace(/[^A-Z]/g, '')))} />
+    </div>
+  )
   const probarCanal = async () => {
     setPrueba(null)
     try {
@@ -202,7 +228,8 @@ export function Sistema({ id, yo, ir }: { id: string; yo: Yo; ir: (r: string) =>
   const guardar = (ev?: React.FormEvent) => {
     ev?.preventDefault()
     const secretos: Record<string, string> = {}
-    for (const [k, v] of Object.entries(nuevos)) if (v) secretos[k] = v
+    // `s:<campo>` es lo escrito en la fila de un secreto (se guarda con su propio botón), no va en este PUT
+    for (const [k, v] of Object.entries(nuevos)) if (v && !k.startsWith('s:')) secretos[k] = v
     // un número vacío en los límites de adjuntos significa «techo global»
     const adj = { ...(config.adjuntos as Record<string, unknown> | undefined) }
     for (const k of ['max_archivos', 'max_kb']) if (adj[k] === '') adj[k] = null
@@ -373,12 +400,48 @@ export function Sistema({ id, yo, ir }: { id: string; yo: Yo; ir: (r: string) =>
                     No oficial: automatiza WhatsApp Web y puede provocar el baneo del número. Sin botones: las escrituras se confirman escribiendo un código. Uso recomendado: pruebas.
                   </AlertDescription>
                 </Alert>
-                {campo('canal_mensajeria.base_url', 'URL del servidor OpenWA (un host interno debe figurar en ASISTENTE_HOSTS_INTERNOS_PERMITIDOS)')}
-                {campo('canal_mensajeria.session_id', 'ID de la sesión de OpenWA')}
-                <p className="text-sm text-muted-foreground">
-                  Registre en OpenWA un webhook a <span className="font-mono">/canal/{id}/webhook</span> con el evento
-                  message.received y el mismo secret que cargue abajo. Active RESOLVE_LID_TO_PHONE=true en OpenWA.
-                </p>
+                <div className="grid gap-2">
+                  <Label htmlFor="sesion">Sesión de WhatsApp</Label>
+                  <Select id="sesion" disabled={!puede || invitados.length > 0} value={sesionDe}
+                    onChange={(e) => elegirSesion(e.target.value)}>
+                    <option value="">Sesión propia (este sistema es el dueño)</option>
+                    {(vista.sesiones_openwa ?? []).map((s) => (
+                      <option key={s.id} value={s.id}>
+                        Usar la sesión de {s.id}{s.prefijo ? ` (prefijo ${s.prefijo})` : ' (sin prefijo)'}{s.habilitado ? '' : ' · deshabilitado'}
+                      </option>
+                    ))}
+                  </Select>
+                </div>
+                {sesionDe === '' && (
+                  <>
+                    {campo('canal_mensajeria.base_url', 'URL del servidor OpenWA (un host interno debe figurar en ASISTENTE_HOSTS_INTERNOS_PERMITIDOS)')}
+                    {campo('canal_mensajeria.session_id', 'ID de la sesión de OpenWA')}
+                    <p className="text-sm text-muted-foreground">
+                      Registre en OpenWA un webhook a <span className="font-mono">/canal/{id}/webhook</span> con el evento
+                      message.received y el mismo secret que cargue abajo. Active RESOLVE_LID_TO_PHONE=true en OpenWA.
+                    </p>
+                  </>
+                )}
+                {campoPrefijo()}
+                {sesionDe !== '' && (
+                  <p className="text-sm text-muted-foreground">
+                    Usa el número, el webhook y los secretos de OpenWA de <span className="font-mono">{sesionDe}</span>: aquí solo
+                    hace falta el token de canal. Los usuarios vinculan con <span className="font-mono">VINCULAR {String(leer(config, 'canal_mensajeria.prefijo') ?? 'PREFIJO')}-…</span>;
+                    si un número está en varios sistemas, elige con <span className="font-mono">CAMBIAR &lt;PREFIJO&gt;</span>.
+                    «Probar conexión» prueba la sesión de {sesionDe}.
+                  </p>
+                )}
+                {invitados.length > 0 && (
+                  <Alert>
+                    <AlertDescription className="grid gap-2">
+                      <span>
+                        La sesión de este sistema la usan también: <span className="font-mono">{invitados.join(', ')}</span>.
+                        Deshabilitar este sistema no los corta; perder la sesión de OpenWA, sí. No se puede quitar el canal ni el prefijo.
+                      </span>
+                      {campo('canal_mensajeria.tope_avisos_sesion', 'Avisos de toda la sesión en 24 h (vacío = 200)', 'number')}
+                    </AlertDescription>
+                  </Alert>
+                )}
               </div>
             )}
             {proveedor !== '' && (
