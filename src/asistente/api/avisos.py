@@ -16,6 +16,7 @@ from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, StrictStr, ValidationError
 
+from asistente.api.canal_traza import registrar_salida
 from asistente.api.deps import servicios
 from asistente.api.errores import ErrorApi
 from asistente.servicios import Servicios
@@ -112,6 +113,20 @@ def _almacen(svc: Servicios):
 @router.post("/sistemas/{sistema_id}/avisos")
 async def recibir(sistema_id: str, request: Request, svc: Servicios = Depends(servicios)) -> JSONResponse:
     sistema = _autenticar(svc, sistema_id, request)  # antes que nada: sin credencial no se revela nada más
+    try:
+        return await _recibir(sistema, sistema_id, request, svc)
+    except ErrorApi as ex:
+        # Un aviso que no entra a la cola tampoco queda en `avisos`: el registro del canal lo muestra rechazado.
+        if ex.status in (409, 413, 422, 429):
+            wa_id, id_evento, tipo = getattr(request.state, "aviso", (None, None, None))
+            await registrar_salida(svc, sesion=svc.registro.clave_sesion(sistema_id), sistema_id=sistema_id,
+                                   contacto=wa_id, tipo="aviso", resultado="rechazado", motivo=ex.codigo,
+                                   codigo=str(ex.status), detalle={"id_evento": id_evento, "tipo_aviso": tipo}
+                                   if id_evento else None)
+        raise
+
+
+async def _recibir(sistema, sistema_id: str, request: Request, svc: Servicios) -> JSONResponse:
     cfg = sistema.avisos
     cuerpo = await request.body()  # TopeCuerpo ya cortó lo desmesurado (1 MB); aquí el tope propio
     if len(cuerpo) > MAX_CUERPO:
@@ -121,6 +136,7 @@ async def recibir(sistema_id: str, request: Request, svc: Servicios = Depends(se
     except ValidationError as ex:  # sin los valores recibidos: el texto no debe volver en el error ni al log
         campos = sorted({".".join(str(x) for x in d["loc"]) for d in ex.errors()})
         raise ErrorApi(422, "solicitud_invalida", datos={"campos": campos}) from None
+    request.state.aviso = (e.destinatario.wa_id, e.id_evento, e.tipo)
     if e.adjunto is not None:
         raise ErrorApi(422, "adjunto_no_soportado")
     if e.tipo not in cfg.tipos:

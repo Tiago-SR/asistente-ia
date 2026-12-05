@@ -109,7 +109,12 @@ export function CanalEstado({ id, puede }: { id: string; puede: boolean }) {
           </TableBody>
         </Table>
       )}
-      <Button type="button" variant="outline" size="sm" className="w-fit" onClick={() => void cargar()}>Actualizar</Button>
+      <div className="flex flex-wrap gap-2">
+        <Button type="button" variant="outline" size="sm" className="w-fit" onClick={() => void cargar()}>Actualizar</Button>
+        <Button type="button" variant="outline" size="sm" className="w-fit" onClick={() => (window.location.hash = `/mensajeria/sistema/${id}`)}>
+          Ver el registro de mensajería
+        </Button>
+      </div>
     </div>
   )
 }

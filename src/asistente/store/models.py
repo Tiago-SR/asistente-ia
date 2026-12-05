@@ -354,6 +354,61 @@ class CanalMensaje(Base):
     creado_en: Mapped[datetime] = mapped_column(_ahora(), server_default=func.now())
 
 
+class CanalEvento(Base):
+    """Registro operativo del canal (panel → Mensajería): una fila por mensaje, sin contenido (opción A+D).
+
+    - Entrada: se crea al empezar a procesar (`recibido`) y se cierra con su desenlace, el sistema al que se enrutó y
+      el motivo. Una que queda en `recibido` es la señal de que algo se cortó a mitad.
+    - Salida: un mensaje que el asistente intentó enviar (acuse, respuesta, confirmación, aviso, …) con su resultado.
+    El teléfono va como HMAC (clave derivada de las claves maestras) más los últimos 4 dígitos; nunca el código de
+    VINCULAR. `sistema_id` NULL = de la sesión (prefijo desconocido, sin vínculo, CAMBIAR). `detalle` lleva solo
+    descriptores generados por el servidor (largo, imágenes, duración, tool propuesta). Se purga a 14 días."""
+
+    __tablename__ = "canal_eventos"
+    __table_args__ = (
+        CheckConstraint("direccion IN ('entrada', 'salida')", name="ck_canal_eventos_direccion"),
+        CheckConstraint("resultado IN ('recibido', 'procesado', 'descartado', 'error', 'sin_respuesta', "
+                        "'enviado', 'fallido', 'incierto', 'rechazado')", name="ck_canal_eventos_resultado"),
+        Index("ix_canal_eventos_sesion", "sesion_id", "id"),
+        Index("ix_canal_eventos_sistema", "sistema_id", "id"),
+        Index("ix_canal_eventos_contacto", "contacto_hmac"),
+        Index("ix_canal_eventos_creado_brin", "creado_en", postgresql_using="brin"),
+        # Un reenvío del proveedor no agrega filas (suma `reenvios`).
+        Index("ux_canal_eventos_entrada", "sesion_id", "mensaje_id", unique=True,
+              postgresql_where="direccion = 'entrada'"),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    creado_en: Mapped[datetime] = mapped_column(_ahora(), server_default=func.now())
+    actualizado_en: Mapped[datetime | None] = mapped_column(_ahora())
+    sesion_id: Mapped[str] = mapped_column(String(64))  # dueño de la sesión o el propio sistema; se fija al escribir
+    sistema_id: Mapped[str | None] = mapped_column(String(64))
+    contacto_hmac: Mapped[str | None] = mapped_column(String(64))
+    contacto_ult4: Mapped[str | None] = mapped_column(String(4))
+    direccion: Mapped[str] = mapped_column(String(8))
+    tipo: Mapped[str] = mapped_column(String(24))
+    medio: Mapped[str | None] = mapped_column(String(16))
+    resultado: Mapped[str] = mapped_column(String(16))
+    motivo: Mapped[str | None] = mapped_column(String(32))
+    codigo: Mapped[str | None] = mapped_column(String(32))
+    mensaje_id: Mapped[str | None] = mapped_column(String(128))
+    respuesta_a: Mapped[str | None] = mapped_column(String(128))  # mensaje_id de la entrada que la originó
+    aviso_id: Mapped[int | None] = mapped_column(BigInteger)
+    request_id: Mapped[str | None] = mapped_column(String(32))
+    reenvios: Mapped[int] = mapped_column(Integer, server_default="0")
+    detalle: Mapped[dict | None] = mapped_column(JSONB)
+
+
+class CanalFirmaInvalida(Base):
+    """Webhooks rechazados por firma, por sistema y hora: un secreto mal cargado tira todo en silencio."""
+
+    __tablename__ = "canal_firmas_invalidas"
+
+    sistema_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    hora: Mapped[datetime] = mapped_column(_ahora(), primary_key=True)
+    n: Mapped[int] = mapped_column(Integer, server_default="0")
+
+
 class CanalVinculo(Base):
     """Contacto vinculado en un sistema; la identidad del usuario la resuelve el sistema anfitrión."""
 
@@ -400,6 +455,9 @@ class Aviso(Base):
     lease_hasta: Mapped[datetime | None] = mapped_column(_ahora())
     caduca_en: Mapped[datetime] = mapped_column(_ahora())
     error: Mapped[str | None] = mapped_column(String(200))
+    # Por qué se pospuso por última vez (`diferir`): tope_numero, tope_sistema, tope_sesion o conversando. Solo vale
+    # mientras `proximo_intento` está en el futuro; vencido, el aviso está «en cola».
+    motivo_espera: Mapped[str | None] = mapped_column(String(32))
     mensaje_id: Mapped[str | None] = mapped_column(String(128))
     enviado_en: Mapped[datetime | None] = mapped_column(_ahora())
     creado_en: Mapped[datetime] = mapped_column(_ahora(), server_default=func.now())

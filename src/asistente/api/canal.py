@@ -69,6 +69,11 @@ async def recibir(sistema_id: str, request: Request, tareas: BackgroundTasks,
     canal = _canal(svc, sistema_id)
     cuerpo = await request.body()  # TopeCuerpo ya cortó lo desmesurado
     if not canal.autenticar(str(request.url), cuerpo, dict(request.headers)):
+        if svc.canal_eventos is not None:  # un secreto mal cargado tira todo en silencio: se cuenta por hora
+            try:
+                await svc.canal_eventos.firma_invalida(sistema_id)
+            except Exception:
+                log.exception("canal %s: no se pudo contar la firma inválida", sistema_id)
         raise ErrorApi(403, "no_autorizado")
     entrantes, estados = canal.parsear(cuerpo)
     log.info("canal %s: webhook firmado con %d mensajes y %d estados", sistema_id, len(entrantes), len(estados))
@@ -89,4 +94,9 @@ async def recibir(sistema_id: str, request: Request, tareas: BackgroundTasks,
                 tareas.add_task(enrutar, svc, sistema_id, canal, m)
             else:  # sesión de un solo sistema: el flujo de siempre
                 tareas.add_task(procesar, svc, sistema_id, canal, m)
+        elif svc.canal_eventos is not None:
+            try:
+                await svc.canal_eventos.reenvio(sistema_id, m.id)
+            except Exception:
+                log.exception("canal %s: no se pudo contar el reenvío", sistema_id)
     return {"ok": True}

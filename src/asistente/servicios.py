@@ -1,6 +1,7 @@
 """Cableado de dependencias. La API solo ve esta estructura, así los tests inyectan fakes."""
 
 import logging
+import os
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from urllib.parse import urlsplit
@@ -36,6 +37,7 @@ from asistente.store.archivos import ArchivosSql
 from asistente.store.auditoria import AuditoriaSql
 from asistente.store.avisos import AvisosSql
 from asistente.store.canal import MensajesCanal, VinculosCanal
+from asistente.store.canal_eventos import RegistroCanal
 from asistente.store.memoria import MemoriaSql
 from asistente.store.metricas import MetricasSql
 from asistente.store.recientes import RecientesSql
@@ -78,6 +80,7 @@ class Servicios:
     canal_mensajes: MensajesCanal | None = None  # dedupe de entrantes del canal de mensajería
     canal_vinculos: VinculosCanal | None = None  # contactos vinculados por sistema
     avisos: AvisosSql | None = None  # cola de avisos salientes del anfitrión
+    canal_eventos: RegistroCanal | None = None  # registro operativo del canal (panel → Mensajería), sin contenido
     http: httpx.AsyncClient | None = None  # cliente saliente compartido (canales de mensajería)
 
 
@@ -170,6 +173,15 @@ def _fabrica_web(settings: Settings) -> WebConRespaldo | None:
     return WebConRespaldo(proveedores, pausa_cupo_s=settings.web_pausa_cupo_s)
 
 
+def _clave_contactos(cifrador: Cifrador | None) -> bytes:
+    """Clave del HMAC de los teléfonos del registro del canal. Sin claves maestras, una al azar por proceso: el registro
+    sigue funcionando, pero la búsqueda por número completo no encuentra lo escrito antes de reiniciar."""
+    if cifrador is not None:
+        return cifrador.derivar("canal-contactos")
+    log.warning("sin claves maestras: el registro del canal usa una clave efímera para los teléfonos")
+    return os.urandom(32)
+
+
 def _cerrar(motor, saliente: httpx.AsyncClient):
     async def cierre() -> None:
         await saliente.aclose()
@@ -226,5 +238,6 @@ def construir(settings: Settings) -> Servicios:
         canal_mensajes=MensajesCanal(sesiones),
         canal_vinculos=VinculosCanal(sesiones),
         avisos=AvisosSql(sesiones),
+        canal_eventos=RegistroCanal(sesiones, _clave_contactos(cifrador)),
         http=saliente,
     )

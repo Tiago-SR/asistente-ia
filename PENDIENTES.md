@@ -99,6 +99,15 @@ Se retoma con el panel cerrado (ya lo está). Objetivo: app instalable de escrit
   - **Extras:** en la lista de Sistemas, filtrar y agrupar por grupo, y mostrar las diferencias de cada miembro respecto
     al resto del grupo (detectar instancias que divergieron). Métricas por grupo.
 
+- **Registro de mensajería (hecho 2026-12-05; README, «Registro de mensajería»).** Opción de privacidad elegida: A+D
+  (metadatos, motivo y descriptores, sin contenido; operador solo indicadores). Queda para después, si hace falta:
+  - **B, ver la conversación desde el registro:** cambia el modelo de confianza (el admin vería resultados de tools con
+    datos de negocio), exige guardar `usuario_ref` en el evento, cambiar `CONTRATO.md`/`CANAL_WHATSAPP.md` y auditar cada
+    vista con motivo. Si se hace: por sistema, apagado por defecto y consultando al `asesor`.
+  - El estado de entrega del proveedor (Meta `delivered`/`failed`) no se cruza todavía con el registro (vive en
+    `canal_mensajes`, 8 días); OpenWA no informa entregas.
+  - Alertas fuera del panel (p. ej. sondear `/admin/api/canal/resumen` con el token de automatización).
+
 Sin otros pendientes de implementación (roles, retención de `admin_auditoria` y cambio de contraseña propia están hechos).
 Menores: e2e de sistemas/login/cuenta (solo existe `tests_e2e/panel-metricas.e2e.js`); la Fase 4 (métricas) no tuvo
 prueba manual con datos reales ni evals.

@@ -9,6 +9,7 @@ Si se pierde la clave no hay recuperación: hay que re-emitir los secretos con c
 import base64
 import binascii
 import hashlib
+import hmac
 import os
 import re
 from dataclasses import dataclass
@@ -63,6 +64,12 @@ class Cifrador:
                 raise ErrorCifrado(f"la clave {kid!r} debe tener {LONGITUD_CLAVE} bytes")
         self._claves = {kid: AESGCM(clave) for kid, clave in claves}
         self._kid_activo = claves[0][0]
+        self._raiz = claves[0][1]  # solo para derivar subclaves (`derivar`), nunca para cifrar con ella directamente
+
+    def derivar(self, etiqueta: str) -> bytes:
+        """Subclave de 32 bytes para un uso concreto (p. ej. el HMAC de los teléfonos del registro del canal), derivada
+        de la clave activa: rotarla cambia la subclave."""
+        return hmac.new(self._raiz, f"asistente:{etiqueta}".encode(), hashlib.sha256).digest()
 
     @classmethod
     def desde_texto(cls, texto: str | None) -> "Cifrador":

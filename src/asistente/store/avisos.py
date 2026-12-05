@@ -79,11 +79,12 @@ class AvisosSql:
                 "RETURNING id"), {"id": aviso_id, "lease": lease_s})).scalar_one_or_none()
             return None if tomado is None else await s.get(Aviso, tomado, populate_existing=True)
 
-    async def diferir(self, aviso_id: int, proximo: datetime) -> None:
-        """Pospone un `pendiente` (tope diario alcanzado) sin reclamarlo ni gastar un intento."""
+    async def diferir(self, aviso_id: int, proximo: datetime, motivo: str | None = None) -> None:
+        """Pospone un `pendiente` (tope alcanzado, usuario conversando con otro sistema) sin reclamarlo ni gastar un
+        intento. `motivo` queda para el panel: vale mientras `proximo_intento` esté en el futuro."""
         async with self._sesiones.begin() as s:
             await s.execute(update(Aviso).where(Aviso.id == aviso_id, Aviso.estado == "pendiente").values(
-                proximo_intento=proximo, actualizado_en=func.now()))
+                proximo_intento=proximo, actualizado_en=func.now(), motivo_espera=motivo))
 
     async def ultimo_envio(self, sistema_id: str | list[str]) -> datetime | None:
         """Del sistema o, con una lista, de todos los sistemas de una sesión compartida (el espaciado es del número)."""
@@ -124,7 +125,38 @@ class AvisosSql:
         """Vuelve a la cola (error seguro de «no enviado», o diferido por un tope). Deja de contar como envío."""
         return await self._terminar(
             aviso_id, estado="pendiente", error=error[:ERROR_MAX], proximo_intento=proximo, enviado_en=None,
+            motivo_espera="reintento",
             **({} if consume_intento else {"intentos": Aviso.intentos - 1}))
+
+    # --- panel (registro de mensajería) ---
+
+    async def listar_panel(self, sistemas: list[str], *, estado: str | None = None, ult4: str | None = None,
+                           antes_id: int | None = None, limite: int = 50) -> dict:
+        """Cola e historial de avisos de unos sistemas, más nuevo primero, por cursor `antes_id`. Sin el texto."""
+        limite = max(1, min(limite, 200))
+        q = select(Aviso).where(Aviso.sistema_id.in_(sistemas)).order_by(Aviso.id.desc()).limit(limite + 1)
+        if estado:
+            q = q.where(Aviso.estado == estado)
+        if ult4:
+            q = q.where(Aviso.wa_id.like(f"%{ult4}"))
+        if antes_id:
+            q = q.where(Aviso.id < antes_id)
+        async with self._sesiones() as s:
+            filas = list((await s.execute(q)).scalars())
+        hay_mas = len(filas) > limite
+        filas = filas[:limite]
+        return {"avisos": filas, "siguiente": filas[-1].id if hay_mas and filas else None}
+
+    async def resumen_panel(self, sistemas: list[str]) -> dict:
+        desde = datetime.now(UTC) - timedelta(hours=24)
+        async with self._sesiones() as s:
+            r = (await s.execute(select(
+                func.count().filter(Aviso.estado == "fallido", Aviso.actualizado_en >= desde).label("fallidos"),
+                func.count().filter(Aviso.estado == "incierto", Aviso.actualizado_en >= desde).label("inciertos"),
+                func.count().filter(Aviso.estado.in_(("pendiente", "enviando"))).label("pendientes"),
+                func.min(Aviso.creado_en).filter(Aviso.estado.in_(("pendiente", "enviando"))).label("pendiente_mas_viejo"),
+            ).where(Aviso.sistema_id.in_(sistemas)))).one()
+        return r._asdict()
 
     async def purgar(self, sistema_id: str, retencion_dias: int) -> int:
         """Borra los terminados con más de `retencion_dias`: pasado ese plazo el anfitrión no puede reintentar un

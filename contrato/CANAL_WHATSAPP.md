@@ -49,6 +49,7 @@ DEBE / NO DEBE / PUEDE se leen como en RFC 2119. Cada ID se verifica con el caso
 | CAN-14 | NO DEBEN loguearse `wa_id` completos, códigos ni tokens (solo los últimos 4 dígitos). |
 | CAN-15 | `wa_id` DEBE guardarse y compararse como texto exacto. |
 | CAN-16 | `/token` DEBERÍA responder muy por debajo de los 10 s tras los que el asistente corta. |
+| CAN-17 | (Lo cumple el asistente; informativo para el sistema.) El asistente guarda un **registro operativo sin contenido** de cada mensaje del canal, visible solo para los administradores de su panel: fecha, sistema al que se enrutó, dirección, tipo, desenlace, motivo de descarte o error (p. ej. el código HTTP de `/token` o `/vincular`) y descriptores generados por él (largo del texto, cantidad de imágenes, duración del turno, nombres de tools). NUNCA guarda el texto de los mensajes, el código de VINCULAR ni el `wa_id` en claro (un HMAC más los últimos 4 dígitos). Se borra a los 14 días, o antes si la retención del sistema es menor. |
 
 ## 2. Credencial de servicio: token de canal
 
@@ -218,6 +219,7 @@ ejemplos no implementan el canal completo: guíate por este documento y por `ope
 - **C9** (CAN-10) Token de escritura con una `huella` de una propuesta hecha desde el widget → rechazado.
 - **C10** (CAN-11) Token de escritura para una tool destructiva → `403`.
 - **C11** (CAN-13) Dar de baja al usuario → `/token` pasa a `404`.
+- **C12** (CAN-17, del lado del asistente; `tests/test_canal_registro.py`) Un `/token` que responde `403`, `404` o no responde queda en el registro del panel con ese motivo; un `VINCULAR` nunca deja el código en el registro.
 
 ## 10. Proveedores del canal: qué cambia para el sistema
 

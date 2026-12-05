@@ -229,6 +229,31 @@ sistema (solo los terminados); el texto se borra al terminar el envío. Un aviso
 Los vínculos guardan ahora el `usuario_ref` que el sistema indicó al emitir el primer token (migración 0016): un número recién
 vinculado no recibe avisos hasta ser identificado (se hace al vincular).
 
+### Registro de mensajería (panel → Mensajería)
+
+Para saber cuándo algo falla o falta, el panel muestra en **Mensajería** (`#/mensajeria`, o «Ver el registro de
+mensajería» desde la página del sistema) cada mensaje del canal **sin contenido** (decisión de privacidad A+D,
+`contrato/CANAL_WHATSAPP.md` CAN-17):
+
+- **Entradas**, con su desenlace (`procesado`, `descartado`, `error`, `sin_respuesta`; `recibido` = cortada a mitad), el
+  sistema al que se enrutaron y el motivo: número sin vínculo, VINCULAR con prefijo desconocido o código inválido, cupo
+  excedido, `/token` con 403/404/timeout, LLM no configurado, cuota, turno incompleto («No pude responder»), etc.
+- **Salidas** (acuse, respuesta, «No pude responder», confirmación 1/2, resultado de la acción, vinculado, CAMBIAR,
+  documento, aviso) atadas a la entrada que las originó, también cuando el canal falla (`fallido`/`incierto`).
+- **Avisos**: la cola y el historial de la tabla `avisos`, con el motivo de espera (`tope_numero`, `tope_sistema`,
+  `tope_sesion`, `conversando`, `reintento`, o «en cola») y los rechazados al recibirlos (409/413/422/429).
+- **Indicadores** (24 h): envíos fallidos/inciertos, entradas con error, avisos pendientes y el más viejo, última entrada de
+  la sesión (alerta si salen mensajes pero no entra ninguno en 6 h), entradas atascadas y webhooks con firma inválida.
+
+En una sesión OpenWA compartida se ve la sesión entera (dueño, invitados y lo que no se pudo enrutar) o un solo sistema
+(solo sus filas). Tabla `canal_eventos` (migración `0018`): una fila por mensaje con metadatos, motivo y descriptores
+generados por el servidor (largo, imágenes, duración, tools, `request_id` para cruzar con los logs); el teléfono va como
+HMAC (subclave de `ASISTENTE_CLAVES_MAESTRAS`) más los últimos 4 dígitos, y se busca por esos 4 o por el número completo.
+Nunca guarda texto ni el código de VINCULAR. Se purga a 14 días (o la retención del sistema, si es menor). Solo `admin`
+ve el registro y los avisos (`canal.leer`); el operador y el token de automatización, solo los indicadores
+(`/admin/api/canal/resumen`). El flujo anota en una traza por mensaje (`api/canal_traza.py`) que se escribe una vez al
+terminar: un `return` sin instrumentar aparece como `sin_respuesta / desconocido`.
+
 Webhook: `GET/POST /canal/{sistema_id}/webhook` (sin sesión ni CSRF; autentica la firma del proveedor; todo fallo es 403).
 El `location /` del nginx de ejemplo ya lo deja pasar (`/admin` y `/panel` siguen cerrados). En dev, un túnel HTTPS
 (cloudflared/ngrok) hacia el puerto 8100. Por ahora un mensaje solo se registra; no se responde.

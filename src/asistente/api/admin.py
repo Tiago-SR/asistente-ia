@@ -115,7 +115,8 @@ async def admin(request: Request, svc: Servicios = Depends(servicios)) -> Servic
 # Permisos por rol. Las escrituras exigen una sesión de usuario (el token estático es solo automatización:
 # recargar y leer). Abrir algo al operador es cambiar esta tabla, no cada endpoint.
 PERMISOS: dict[str, frozenset[str]] = {
-    "admin": frozenset({"sistemas.escribir", "sistemas.leer", "usuarios.gestionar", "auditoria.leer", "metricas.leer"}),
+    "admin": frozenset({"sistemas.escribir", "sistemas.leer", "usuarios.gestionar", "auditoria.leer", "metricas.leer",
+                        "canal.leer"}),
     "operador": frozenset({"metricas.leer"}),
 }
 
@@ -159,6 +160,8 @@ _ESPERA_MANIFIESTO_S = 3.0  # tope por sistema al listar
 _USUARIOS = Depends(requiere("usuarios.gestionar"))
 _AUDITORIA = Depends(requiere("auditoria.leer"))
 _METRICAS = Depends(requiere("metricas.leer"))
+_CANAL = Depends(requiere("canal.leer"))  # el registro fila por fila (quién escribe, cuándo, a qué sistema): solo admin
+_CANAL_RESUMEN = Depends(requiere("metricas.leer", token_ok=True))  # conteos e indicadores: también operador y token
 
 
 class _Secretos(BaseModel):
@@ -944,3 +947,133 @@ async def errores_canal(sistema_id: str, svc: Servicios = _LEER) -> dict:
     return {"errores": [{"numero": _enmascarar(f.contacto), "tipo": f.tipo, "codigo": f.error,
                          "motivo": MOTIVOS_FALLO.get(int(f.error)) if f.error and f.error.isdigit() else None,
                          "cuando": f.creado_en.isoformat()} for f in filas]}
+
+
+# --- Registro de mensajería (panel → Mensajería) ---
+# Sin contenido (opción A+D): metadatos, desenlace, motivo y descriptores generados por el servidor. Una sesión OpenWA
+# compartida se ve entera (dueño + invitados + lo que no se pudo enrutar) o por sistema (solo sus filas).
+
+_ID_RE = r"^[A-Za-z0-9_.-]{1,64}$"
+
+
+def _registro_canal(svc: Servicios):
+    if svc.canal_eventos is None or svc.avisos is None:
+        raise ErrorApi(503, "sin_base_de_datos")
+    return svc.canal_eventos
+
+
+def _sesiones_canal(svc: Servicios) -> dict[str, dict]:
+    reg = svc.registro
+    grupos: dict[str, list] = {}
+    for s in reg.todos():
+        if s.canal_mensajeria is not None:
+            grupos.setdefault(reg.clave_sesion(s.id), []).append(s)
+    for x in reg.sesiones_openwa():  # un dueño deshabilitado sigue prestando la sesión a sus invitados
+        if reg.invitados(x["id"]):
+            grupos.setdefault(x["id"], [])
+    salida: dict[str, dict] = {}
+    for sesion, miembros in sorted(grupos.items()):
+        dueno = reg.obtener(sesion)
+        salida[sesion] = {
+            "id": sesion, "nombre": dueno.nombre if dueno else sesion, "habilitado": dueno is not None,
+            "compartida": bool(reg.invitados(sesion)),
+            "miembros": [{"id": m.id, "nombre": m.nombre, "rol": "dueño" if m.id == sesion else "invitado"}
+                         for m in sorted(miembros, key=lambda m: (m.id != sesion, m.id))]}
+    return salida
+
+
+def _alcance(svc: Servicios, sesion: str | None, sistema: str | None) -> tuple[str, str | None, list[str]]:
+    """(sesión, sistema o None, sistemas cuyos avisos entran). Con solo `sistema`, la sesión es la suya."""
+    if not sesion and not sistema:
+        raise ErrorApi(422, "falta_sesion_o_sistema")
+    ses = sesion or svc.registro.clave_sesion(sistema)
+    if sistema:
+        return ses, sistema, [sistema]
+    info = _sesiones_canal(svc).get(ses)
+    return ses, None, sorted({ses, *(m["id"] for m in info["miembros"])} if info else {ses})
+
+
+def _iso(d: datetime | None) -> str | None:
+    return d.isoformat() if d else None
+
+
+@router.get("/canal/sesiones")
+async def sesiones_canal(svc: Servicios = _CANAL_RESUMEN) -> dict:
+    """Sesiones de mensajería y sus sistemas (id y nombre, sin configuración), para el selector."""
+    return {"sesiones": list(_sesiones_canal(svc).values())}
+
+
+@router.get("/canal/resumen")
+async def resumen_canal(sesion: str | None = Query(None, pattern=_ID_RE), sistema: str | None = Query(None, pattern=_ID_RE),
+                        svc: Servicios = _CANAL_RESUMEN) -> dict:
+    """Indicadores rápidos (24 h): salidas fallidas o inciertas, entradas con error o descartadas, entradas que
+    quedaron a mitad, avisos pendientes y el más viejo, última entrada de la sesión y firmas inválidas."""
+    registro = _registro_canal(svc)
+    ses, sis, sistemas = _alcance(svc, sesion, sistema)
+    ev = await registro.resumen(sesion=ses, sistema=sis)
+    av = await svc.avisos.resumen_panel(sistemas)
+    return {"sesion": ses, "sistema": sis,
+            "salidas_fallidas": ev["salidas_fallidas"], "salidas_inciertas": ev["salidas_inciertas"],
+            "avisos_rechazados": ev["avisos_rechazados"], "entradas": ev["entradas"],
+            "entradas_error": ev["entradas_error"], "entradas_descartadas": ev["entradas_descartadas"],
+            "atascadas": ev["atascadas"], "avisos_fallidos": av["fallidos"], "avisos_inciertos": av["inciertos"],
+            "avisos_pendientes": av["pendientes"], "pendiente_mas_viejo": _iso(av["pendiente_mas_viejo"]),
+            "ultima_entrada": _iso(ev["ultima_entrada"]), "ultima_salida": _iso(ev["ultima_salida"]),
+            "silencio": ev["silencio"], "firmas_invalidas": ev["firmas_invalidas"]}
+
+
+def _nombre(svc: Servicios, sistema_id: str | None) -> str | None:
+    s = svc.registro.obtener(sistema_id) if sistema_id else None
+    return s.nombre if s else None
+
+
+@router.get("/canal/registro")
+async def registro_canal(
+        sesion: str | None = Query(None, pattern=_ID_RE), sistema: str | None = Query(None, pattern=_ID_RE),
+        numero: str | None = Query(None, pattern=r"^[0-9]{4}$|^[0-9]{8,15}$"),
+        direccion: str | None = Query(None, pattern=r"^(entrada|salida)$"),
+        tipo: str | None = Query(None, pattern=r"^[a-z_]{1,24}$"), resultado: str | None = Query(None, pattern=r"^[a-z_]{1,16}$"),
+        desde: datetime | None = None, hasta: datetime | None = None,
+        antes_id: int | None = Query(None, ge=1), limite: int = Query(50, ge=1, le=200),
+        svc: Servicios = _CANAL) -> dict:
+    """Mensajes entrantes y salientes, más nuevo primero (cursor `antes_id`). El número se busca por sus últimos 4
+    dígitos o completo (se compara su HMAC: no se guarda)."""
+    registro = _registro_canal(svc)
+    ses, sis, _ = _alcance(svc, sesion, sistema)
+    r = await registro.listar(sesion=ses, sistema=sis, numero=numero, direccion=direccion, tipo=tipo,
+                              resultado=resultado, desde=desde, hasta=hasta, antes_id=antes_id, limite=limite)
+    return {"siguiente": r["siguiente"], "eventos": [{
+        "id": e.id, "cuando": e.creado_en.isoformat(), "actualizado": _iso(e.actualizado_en), "sesion": e.sesion_id,
+        "sistema": e.sistema_id, "sistema_nombre": _nombre(svc, e.sistema_id),
+        "numero": "•••" + e.contacto_ult4 if e.contacto_ult4 else None, "direccion": e.direccion, "tipo": e.tipo,
+        "medio": e.medio, "resultado": e.resultado, "motivo": e.motivo, "codigo": e.codigo,
+        "mensaje_id": e.mensaje_id, "respuesta_a": e.respuesta_a, "aviso_id": e.aviso_id,
+        "request_id": e.request_id, "reenvios": e.reenvios, "detalle": e.detalle} for e in r["eventos"]]}
+
+
+def _espera(a, ahora: datetime) -> dict | None:
+    """Por qué no salió todavía un pendiente: hasta cuándo y el motivo (tope, conversando, reintento) o «en cola»."""
+    if a.estado != "pendiente":
+        return None
+    if a.proximo_intento > ahora:
+        return {"estado": "en_espera", "hasta": a.proximo_intento.isoformat(), "motivo": a.motivo_espera}
+    return {"estado": "en_cola", "hasta": None, "motivo": None}  # espaciado o detrás de otro aviso del sistema
+
+
+@router.get("/canal/avisos")
+async def avisos_canal(sesion: str | None = Query(None, pattern=_ID_RE), sistema: str | None = Query(None, pattern=_ID_RE),
+                       estado: str | None = Query(None, pattern=r"^(pendiente|enviando|enviado|fallido|incierto)$"),
+                       numero: str | None = Query(None, pattern=r"^[0-9]{4}$"),
+                       antes_id: int | None = Query(None, ge=1), limite: int = Query(50, ge=1, le=200),
+                       svc: Servicios = _CANAL) -> dict:
+    """Cola e historial de avisos (sin el texto, que además se borra al terminar el envío)."""
+    _registro_canal(svc)
+    _, _, sistemas = _alcance(svc, sesion, sistema)
+    r = await svc.avisos.listar_panel(sistemas, estado=estado, ult4=numero, antes_id=antes_id, limite=limite)
+    ahora = datetime.now(UTC)
+    return {"siguiente": r["siguiente"], "avisos": [{
+        "id": a.id, "sistema": a.sistema_id, "sistema_nombre": _nombre(svc, a.sistema_id), "id_evento": a.id_evento,
+        "tipo": a.tipo, "ref": a.ref, "numero": _enmascarar(a.wa_id), "estado": a.estado, "intentos": a.intentos,
+        "error": a.error, "espera": _espera(a, ahora), "creado_en": a.creado_en.isoformat(),
+        "actualizado_en": a.actualizado_en.isoformat(), "enviado_en": _iso(a.enviado_en),
+        "caduca_en": a.caduca_en.isoformat()} for a in r["avisos"]]}

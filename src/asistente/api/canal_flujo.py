@@ -18,6 +18,7 @@ from zoneinfo import ZoneInfo
 
 import httpx
 
+from asistente.api.canal_traza import Motivo, Traza, actual, registrar_salida, trazar
 from asistente.api.chat import armar_turno
 from asistente.api.confirmaciones import cancelar_pendiente, ejecutar_confirmada
 from asistente.api.deps import Sesion
@@ -58,8 +59,8 @@ _locks: weakref.WeakValueDictionary[tuple[str, str], asyncio.Lock] = weakref.Wea
 class _SistemaRechaza(Exception):
     """El sistema no emite token para este número (sin vínculo, caducado, revocado) o no se pudo hablar con él."""
 
-    def __init__(self, definitivo: bool) -> None:
-        self.definitivo = definitivo
+    def __init__(self, definitivo: bool, codigo: str) -> None:
+        self.definitivo, self.codigo = definitivo, codigo  # codigo: "404", "403", "timeout", "conexion", …
 
 
 async def _pedir(svc: Servicios, sistema_id: str, ruta: str, cuerpo: dict) -> dict:
@@ -68,35 +69,72 @@ async def _pedir(svc: Servicios, sistema_id: str, ruta: str, cuerpo: dict) -> di
     if s is None or not token or svc.http is None:
         if s is not None and not token:
             log.warning("canal %s: falta el secreto token_canal", sistema_id)
-        raise _SistemaRechaza(False)
+        raise _SistemaRechaza(False, "sin_token_canal" if s is not None and not token else "sin_sistema")
     try:
         r = await svc.http.post(
             s.base_url.rstrip("/") + ruta, json={"canal": "whatsapp", **cuerpo}, timeout=10.0,
             headers={"Authorization": f"Bearer {token}", "X-Asistente-Contrato": "1"}, follow_redirects=False)
     except httpx.HTTPError as e:
         log.warning("canal %s: no se pudo contactar al sistema (%s)", sistema_id, type(e).__name__)
-        raise _SistemaRechaza(False) from e
+        raise _SistemaRechaza(False, "timeout" if isinstance(e, httpx.TimeoutException) else "conexion") from e
     if r.status_code == 200:
         try:
             return r.json()
         except ValueError:
             pass
     log.warning("canal %s: %s respondió HTTP %s", sistema_id, ruta, r.status_code)
-    raise _SistemaRechaza(r.status_code == 404)
+    raise _SistemaRechaza(r.status_code == 404, str(r.status_code) if r.status_code != 200 else "respuesta_invalida")
+
+
+def _motivo_token(e: _SistemaRechaza) -> Motivo:
+    return {"404": Motivo.TOKEN_404, "403": Motivo.TOKEN_403, "timeout": Motivo.TOKEN_TIMEOUT,
+            "sin_token_canal": Motivo.SIN_TOKEN_CANAL, "sin_sistema": Motivo.SIN_SISTEMA}.get(e.codigo, Motivo.TOKEN_ERROR)
+
+
+def _traza() -> Traza:
+    """La traza activa, o una descartable (p. ej. en el worker de avisos no hay entrada que registrar)."""
+    return actual() or _SIN_TRAZA
+
+
+class _Nada(Traza):
+    def __init__(self) -> None:  # sin estado: cada anotación se descarta
+        pass
+
+    def __setattr__(self, nombre, valor) -> None:
+        pass
+
+    def destino(self, *a) -> None: ...
+    def descartar(self, *a, **k) -> None: ...
+    def error(self, *a, **k) -> None: ...
+    def nota(self, *a, **k) -> None: ...
+    def dato(self, **k) -> None: ...
+
+
+_SIN_TRAZA = _Nada()
 
 
 async def procesar(svc: Servicios, sistema_id: str, canal: Canal, m: Entrante, *, sesion: str | None = None) -> None:
     """Un mensaje para `sistema_id`. Con `sesion` lo llama `enrutar` (sesión OpenWA compartida): la entrada ya se contó
     con la clave de la sesión y el candado del número ya está tomado; el cupo de vincular también es de la sesión, así
     que alternar prefijos no multiplica los intentos."""
-    if svc.canal_vinculos is None or (
-            sesion is None and not await _cupo(svc, sistema_id, m.contacto, "entrada", 20, 300, 600, 10000)):
+    if svc.canal_vinculos is None:
+        return
+    async with trazar(svc, sesion or sistema_id, m) as t:
+        t.destino(sistema_id)
+        await _procesar(svc, sistema_id, canal, m, sesion, t)
+
+
+async def _procesar(svc: Servicios, sistema_id: str, canal: Canal, m: Entrante, sesion: str | None, t: Traza) -> None:
+    if sesion is None and not await _cupo(svc, sistema_id, m.contacto, "entrada", 20, 300, 600, 10000):
+        t.descartar(Motivo.CUPO_ENTRADA)
         return
     canal = _Registrando(canal, svc, sistema_id)
     try:
         cod = _VINCULAR.match(m.texto or "") if m.tipo == "texto" else None
         if cod:
+            t.tipo = "vincular"
             if not await _cupo(svc, sesion or sistema_id, m.contacto, "vincular", 3, 10, 30, 200):
+                t.descartar(Motivo.CUPO_VINCULAR)
                 return  # silencio, igual que con un código inválido
             await _vincular(svc, sistema_id, canal, m, cod.group(1))
         elif await svc.canal_vinculos.activo(sistema_id, m.contacto):
@@ -106,11 +144,14 @@ async def procesar(svc: Servicios, sistema_id: str, canal: Canal, m: Entrante, *
                 elif not (not canal.tiene_botones and m.tipo == "texto" and (c := _OPCION.match(m.texto or ""))
                           and await _opcion_texto(svc, sistema_id, canal, m, c[1])):  # con una propuesta pendiente no llega al LLM
                     await _turno(svc, sistema_id, canal, m)
-        # else: sin vínculo y sin código, silencio
+        else:  # sin vínculo y sin código, silencio
+            t.descartar(Motivo.SIN_VINCULO)
     except ErrorCanal as e:
         log.warning("canal %s: no se pudo enviar (%s)", sistema_id, e.codigo)
+        t.error(Motivo.ERROR_ENVIO, str(e.estado or e.codigo or "") or None)
     except Exception:
         log.exception("canal %s: error procesando %s", sistema_id, m.id)
+        t.error(Motivo.ERROR_INESPERADO)
 
 
 def prefijo_de(sistema) -> str | None:
@@ -126,22 +167,35 @@ async def enrutar(svc: Servicios, sesion: str, canal: Canal, m: Entrante) -> Non
       código nunca se reparte: revelaría el número a un sistema ajeno y multiplicaría la fuerza bruta);
     - lo demás va al sistema activo del número (último elegido); con 2+ vínculos, `CAMBIAR <PREFIJO>` lo cambia y cada
       respuesta lleva el nombre del sistema. Solo cuentan los sistemas habilitados."""
-    if svc.canal_vinculos is None or not await _cupo(svc, sesion, m.contacto, "entrada", 20, 300, 600, 10000):
+    if svc.canal_vinculos is None:
+        return
+    async with trazar(svc, sesion, m) as t:
+        await _enrutar(svc, sesion, canal, m, t)
+
+
+async def _enrutar(svc: Servicios, sesion: str, canal: Canal, m: Entrante, t: Traza) -> None:
+    if not await _cupo(svc, sesion, m.contacto, "entrada", 20, 300, 600, 10000):
+        t.descartar(Motivo.CUPO_ENTRADA)
         return
     miembros = {s.id: s for s in svc.registro.miembros(sesion)}
     try:
         async with candado(sesion, m.contacto):
             cod = _VINCULAR.match(m.texto or "") if m.tipo == "texto" else None
             if cod:
+                t.tipo = "vincular"
                 prefijo = cod.group(1).split("-", 1)[0].upper() if "-" in cod.group(1) else ""
                 destino = next((i for i, s in miembros.items() if prefijo_de(s) == prefijo), None)
                 if destino is not None:
                     await procesar(svc, destino, canal, m, sesion=sesion)
+                else:  # el código nunca se guarda, tampoco su prefijo
+                    t.descartar(Motivo.PREFIJO_DESCONOCIDO)
                 return
             activos = await svc.canal_vinculos.activos_de(m.contacto, list(miembros))
             if not activos:
+                t.descartar(Motivo.SIN_VINCULO)
                 return  # sin vínculo en ningún sistema de la sesión: silencio
             if len(activos) > 1 and m.tipo == "texto" and (c := _CAMBIAR.match(m.texto or "")):
+                t.tipo = "cambiar"
                 await _cambiar(svc, sesion, canal, m, [miembros[v.sistema_id] for v in activos], c[1])
                 return
             destino = miembros[activos[0].sistema_id]
@@ -149,13 +203,15 @@ async def enrutar(svc: Servicios, sesion: str, canal: Canal, m: Entrante) -> Non
             await procesar(svc, destino.id, salida, m, sesion=sesion)
     except ErrorCanal as e:
         log.warning("canal %s: no se pudo enviar (%s)", sesion, e.codigo)
+        t.error(Motivo.ERROR_ENVIO, str(e.estado or e.codigo or "") or None)
     except Exception:
         log.exception("canal %s: error enrutando %s", sesion, m.id)
+        t.error(Motivo.ERROR_INESPERADO)
 
 
 async def _cambiar(svc: Servicios, sesion: str, canal: Canal, m: Entrante, sistemas: list, pedido: str | None) -> None:
     """`CAMBIAR [PREFIJO]` con el número vinculado a 2+ sistemas. Solo nombra sistemas de ESTE número."""
-    canal = _Registrando(canal, svc, sesion)
+    canal = _Registrando(canal, svc, sesion, clase="cambiar", de_sesion=True)
     elegido = next((s for s in sistemas if pedido and prefijo_de(s) == pedido.upper()), None)
     if elegido is not None:
         await svc.canal_vinculos.elegir(elegido.id, m.contacto)
@@ -165,6 +221,11 @@ async def _cambiar(svc: Servicios, sesion: str, canal: Canal, m: Entrante, siste
     lineas = [f"Ahora hablás con *{actual.nombre}*.", "Para hablar con otro, escribí:",
               *(f"CAMBIAR {prefijo_de(s)} ({s.nombre})" for s in otros)]
     await canal.enviar_texto(m.contacto, "\n".join(lineas)[:MAX_RESPUESTA])
+
+
+def _como(canal: Canal, clase: str) -> Canal:
+    """El canal anotando lo que sale como `clase` en el registro (acuse, respuesta, …)."""
+    return canal.como(clase) if isinstance(canal, _Registrando) else canal
 
 
 class ConNombre:
@@ -195,27 +256,52 @@ async def _cupo(svc: Servicios, sistema_id: str, contacto: str, clave: str, por_
 
 
 class _Registrando:
-    """El canal, anotando cada mensaje que sale para poder seguir su estado (sin contenido)."""
+    """El canal, anotando cada mensaje que sale (sin contenido): en `canal_mensajes` para seguir su estado en el
+    proveedor y en el registro operativo con su clase (`como("acuse")`, …), también si el envío falla.
+    `de_sesion`: lo envía la sesión, no un sistema (respuesta a CAMBIAR)."""
 
-    def __init__(self, canal: Canal, svc: Servicios, sistema_id: str) -> None:
+    def __init__(self, canal: Canal, svc: Servicios, sistema_id: str, *, clase: str | None = None,
+                 aviso_id: int | None = None, de_sesion: bool = False) -> None:
         self._canal, self._svc, self._sistema_id = canal, svc, sistema_id
+        self._clase, self._aviso_id, self._de_sesion = clase, aviso_id, de_sesion
 
-    async def _anotar(self, mid: str, contacto: str, tipo: str) -> str:
+    def como(self, clase: str) -> "_Registrando":
+        return _Registrando(self._canal, self._svc, self._sistema_id, clase=clase, aviso_id=self._aviso_id,
+                            de_sesion=self._de_sesion)
+
+    async def _evento(self, contacto: str, tipo: str, resultado: str, mid: str | None = None,
+                      codigo: str | None = None, motivo: str | None = None) -> None:
+        t = actual()
+        if t is None and getattr(self._svc, "canal_eventos", None) is None:
+            return
+        await registrar_salida(
+            self._svc, sesion=t.sesion if t else self._svc.registro.clave_sesion(self._sistema_id),
+            sistema_id=None if self._de_sesion else self._sistema_id, contacto=contacto,
+            tipo=self._clase or tipo, resultado=resultado, motivo=motivo, codigo=codigo, mensaje_id=mid,
+            aviso_id=self._aviso_id)
+
+    async def _enviar(self, envio, contacto: str, tipo: str) -> str:
+        try:
+            mid = await envio
+        except ErrorCanal as e:
+            await self._evento(contacto, tipo, "fallido" if e.no_enviado else "incierto",
+                               codigo=str(e.estado or e.codigo or "") or None, motivo=Motivo.ERROR_ENVIO)
+            raise
         try:
             await self._svc.canal_mensajes.registrar_salida(self._sistema_id, mid, contacto, tipo)
         except Exception:
             log.exception("canal %s: no se pudo registrar el mensaje saliente", self._sistema_id)
+        await self._evento(contacto, tipo, "enviado", mid)
         return mid
 
     async def enviar_texto(self, contacto: str, texto: str) -> str:
-        return await self._anotar(await self._canal.enviar_texto(contacto, texto), contacto, "texto")
+        return await self._enviar(self._canal.enviar_texto(contacto, texto), contacto, "texto")
 
     async def enviar_botones(self, contacto: str, cuerpo: str, botones: list[tuple[str, str]]) -> str:
-        return await self._anotar(await self._canal.enviar_botones(contacto, cuerpo, botones), contacto, "botones")
+        return await self._enviar(self._canal.enviar_botones(contacto, cuerpo, botones), contacto, "botones")
 
     async def enviar_documento(self, contacto: str, contenido: bytes, nombre: str, mime: str) -> str:
-        return await self._anotar(
-            await self._canal.enviar_documento(contacto, contenido, nombre, mime), contacto, "documento")
+        return await self._enviar(self._canal.enviar_documento(contacto, contenido, nombre, mime), contacto, "documento")
 
     def __getattr__(self, nombre: str):
         return getattr(self._canal, nombre)
@@ -224,12 +310,13 @@ class _Registrando:
 async def _vincular(svc: Servicios, sistema_id: str, canal: Canal, m: Entrante, codigo: str) -> None:
     try:
         r = await _pedir(svc, sistema_id, "/asistente/canal/vincular", {"wa_id": m.contacto, "codigo": codigo})
-    except _SistemaRechaza:
-        return  # código inválido (404) o sistema sin canal: silencio, sin distinguir
+    except _SistemaRechaza as e:  # código inválido (404) o sistema sin canal: silencio, sin distinguir
+        _traza().descartar(Motivo.CODIGO_INVALIDO if e.definitivo else Motivo.SISTEMA_NO_DISPONIBLE, e.codigo)
+        return
     await svc.canal_vinculos.guardar(sistema_id, m.contacto)
     await _identificar(svc, sistema_id, m.contacto)  # aprende el usuario del vínculo: sin él no se aceptan avisos
     nombre = r.get("nombre")
-    await canal.enviar_texto(m.contacto, f"Listo{', ' + nombre if isinstance(nombre, str) and nombre else ''}: "
+    await _como(canal, "vinculado").enviar_texto(m.contacto, f"Listo{', ' + nombre if isinstance(nombre, str) and nombre else ''}: "
                                          "tu número quedó vinculado. Escribime lo que necesites.")
 
 
@@ -240,14 +327,18 @@ async def _identificar(svc: Servicios, sistema_id: str, contacto: str, extra: di
         t = await _pedir(svc, sistema_id, "/asistente/canal/token", {"wa_id": contacto, **(extra or {})})
         u = await svc.autenticador.validar(t["token"], scope, canal="whatsapp")
     except _SistemaRechaza as e:
+        motivo = _motivo_token(e)
+        (_traza().descartar if e.definitivo else _traza().error)(motivo, e.codigo)
         if e.definitivo:
             log.warning("canal %s: vínculo …%s desactivado (el sistema respondió 404)", sistema_id, contacto[-4:])
             await svc.canal_vinculos.desactivar(sistema_id, contacto)
         return None
     except (TokenInvalido, KeyError, TypeError) as e:
         log.warning("canal %s: token de canal inválido (%s)", sistema_id, type(e).__name__)
+        _traza().error(Motivo.TOKEN_INVALIDO, type(e).__name__)
         return None
     if u.sistema_id != sistema_id:  # el sistema emisor debe ser el de la ruta
+        _traza().error(Motivo.SISTEMA_AJENO)
         return None
     await svc.canal_vinculos.identificar(sistema_id, contacto, u.usuario_ref)  # a quién van los avisos
     return u
@@ -313,6 +404,8 @@ async def _ofrecer(svc: Servicios, sistema_id: str, canal: Canal, u: Usuario, co
             await svc.acciones.cancelar(sistema_id, u.usuario_ref, uuid.UUID(t["id"]))
     if elegida is None:
         return
+    _traza().dato(propuesta=str(elegida.get("tool") or "")[:64] or None)
+    canal = _como(canal, "confirmacion")
     cuerpo = "\n".join(["¿Confirmás esta acción?", str(elegida["resumen"]), *map(str, elegida["lineas"])])
     try:
         if canal.tiene_botones:
@@ -332,6 +425,7 @@ async def _boton(svc: Servicios, sistema_id: str, canal: Canal, m: Entrante) -> 
     f = _BOTON.match(m.boton_id or "")
     if not (clave and f and svc.acciones is not None
             and hmac.compare_digest(_mac(clave, f[1], f[2], m.contacto), f[3])):
+        _traza().descartar(Motivo.BOTON_INVALIDO)
         return
     sistema = svc.registro.obtener(sistema_id)
     u = await _identificar(svc, sistema_id, m.contacto)
@@ -353,6 +447,7 @@ async def _opcion_texto(svc: Servicios, sistema_id: str, canal: Canal, m: Entran
     pendientes = await svc.acciones.pendientes_de(sistema_id, u.usuario_ref, _conv_id(sistema_id, u, m.contacto))
     if not pendientes:
         return False
+    _traza().tipo = "opcion"
     await svc.canal_vinculos.tocar(sistema_id, m.contacto)  # el sistema lo cuenta como uso: el vínculo local también
     await _resolver(svc, sistema_id, sistema, canal, m, u, "ok" if opcion == "1" else "no", pendientes[-1].id)
     return True
@@ -361,13 +456,19 @@ async def _opcion_texto(svc: Servicios, sistema_id: str, canal: Canal, m: Entran
 async def _resolver(svc: Servicios, sistema_id: str, sistema, canal: Canal, m: Entrante, u: Usuario,
                     decision: str, accion_id: uuid.UUID) -> None:
     """Confirma o cancela una propuesta ya autenticada (botón firmado o código)."""
+    traza = _traza()
+    canal = _como(canal, "resultado_accion")
     accion = await svc.acciones.obtener(sistema_id, u.usuario_ref, accion_id)
     if accion is None or accion.estado != "pendiente":
+        traza.nota(Motivo.PROPUESTA_VENCIDA)
         await canal.enviar_texto(m.contacto, VENCIDA)
         return
+    traza.dato(propuesta=accion.tool[:64], decision="confirmar" if decision == "ok" else "cancelar")
     if decision == "no":
-        await canal.enviar_texto(m.contacto, "Listo, cancelado. No se guardó nada."
-                                 if await cancelar_pendiente(svc, Sesion(u, sistema), accion) else VENCIDA)
+        cancelada = await cancelar_pendiente(svc, Sesion(u, sistema), accion)
+        if not cancelada:
+            traza.nota(Motivo.PROPUESTA_VENCIDA)
+        await canal.enviar_texto(m.contacto, "Listo, cancelado. No se guardó nada." if cancelada else VENCIDA)
         return
     if accion.destructiva or accion.tool in memorias.NOMBRES:  # no se ofrecen por este canal; por si acaso
         return
@@ -377,14 +478,17 @@ async def _resolver(svc: Servicios, sistema_id: str, sistema, canal: Canal, m: E
     c = t.accion if t else None
     if (t is None or t.usuario_ref != u.usuario_ref or c is None
             or (c.cid, c.act, c.ph) != (str(accion.id), accion.tool, accion.huella)):
+        traza.error(Motivo.NO_CONFIRMADA)
         await canal.enviar_texto(m.contacto, NO_CONFIRMADA)
         return
     r = await ejecutar_confirmada(svc, Sesion(t, sistema), accion_id)
     if r.get("ok"):
         texto = r["mensaje"]
     elif r.get("error") == "accion_no_pendiente":
+        traza.nota(Motivo.PROPUESTA_VENCIDA)
         texto = VENCIDA
     else:
+        traza.error(Motivo.ACCION_FALLIDA, str(r.get("error") or "")[:32] or None)
         texto = f"No se pudo realizar la acción: {r.get('detalle') or r.get('error')}. No se guardó nada."
     await canal.enviar_texto(m.contacto, a_whatsapp(texto)[:MAX_RESPUESTA])
 
@@ -402,16 +506,21 @@ def _acuse(nombre: str | None, zona: str | None, saludar: bool) -> str:
 
 
 async def _turno(svc: Servicios, sistema_id: str, canal: Canal, m: Entrante) -> None:
+    t = _traza()
     sistema = svc.registro.obtener(sistema_id)
     if sistema is None:
+        t.descartar(Motivo.SIN_SISTEMA)
         return
+    info, fallo = _como(canal, "info"), _como(canal, "fallo")
     es_medio = m.tipo in ("imagen", "documento") and bool(m.medio_ref)
     if not es_medio and (m.tipo != "texto" or not m.texto):
-        await canal.enviar_texto(m.contacto, SOLO_TEXTO)
+        t.nota(Motivo.MEDIO_NO_SOPORTADO)
+        await info.enviar_texto(m.contacto, SOLO_TEXTO)
         return
     texto = (m.texto or "").strip() or ("Te envío este archivo." if es_medio else "")
     if len(texto) > svc.settings.max_mensaje_chars:
-        await canal.enviar_texto(m.contacto, "El mensaje es demasiado largo.")
+        t.nota(Motivo.MENSAJE_LARGO)
+        await info.enviar_texto(m.contacto, "El mensaje es demasiado largo.")
         return
     u = await _identificar(svc, sistema_id, m.contacto)
     if u is None:
@@ -428,27 +537,31 @@ async def _turno(svc: Servicios, sistema_id: str, canal: Canal, m: Entrante) -> 
     activo = inactivo is not None and inactivo < PAUSA_ACUSE
 
     request_id = uuid.uuid4().hex
+    t.request_id = request_id
     try:
         llm, modelo = svc.llm_para(sistema)
     except LLMNoConfigurado:
-        await canal.enviar_texto(m.contacto, FALLO)
+        t.error(Motivo.LLM_NO_CONFIGURADO)
+        await fallo.enviar_texto(m.contacto, FALLO)
         return
     if es_medio and not (llm.capacidades.soporta_imagenes and sistema.adjuntos.habilitado):
-        await canal.enviar_texto(m.contacto, SIN_IMAGENES)
+        t.nota(Motivo.SIN_IMAGENES)
+        await info.enviar_texto(m.contacto, SIN_IMAGENES)
         return
     ctx, config, _, web, excel, version = await armar_turno(
         svc, sistema, u, modelo, request_id, canal="whatsapp",
         entrega_excel=getattr(canal, "tiene_documentos", False))
     # La cuota se reserva antes de descargar y leer el medio: es lo caro, y un medio inválido también cuenta.
     if await reservar_cuota(ctx, svc.limites, svc.metricas):
-        await canal.enviar_texto(m.contacto, FALLO)
+        t.error(Motivo.CUOTA)
+        await fallo.enviar_texto(m.contacto, FALLO)
         return
 
     await asyncio.sleep(random.uniform(1, 5))
     if activo:
         await asyncio.sleep(random.uniform(3, 5))
     else:
-        await canal.enviar_texto(m.contacto, _acuse(u.nombre, sistema.zona_horaria, saludar))
+        await _como(canal, "acuse").enviar_texto(m.contacto, _acuse(u.nombre, sistema.zona_horaria, saludar))
 
     adjuntos: tuple = ()
     if es_medio:
@@ -461,8 +574,10 @@ async def _turno(svc: Servicios, sistema_id: str, canal: Canal, m: Entrante) -> 
                                        max_imagenes=n, max_bytes=tope)
         except (ErrorCanal, medios.MedioInvalido, adj.AdjuntoInvalido) as e:
             log.info("[%s] medio rechazado (%s)", request_id, type(e).__name__)
-            await canal.enviar_texto(m.contacto, MEDIO_FALLO)
+            t.nota(Motivo.MEDIO_INVALIDO, type(e).__name__)
+            await info.enviar_texto(m.contacto, MEDIO_FALLO)
             return
+        t.dato(imagenes=len(adjuntos))
     conv_id = _conv_id(sistema_id, u, m.contacto)
     historial = await svc.repo.historial(sistema_id, u.usuario_ref, conv_id, svc.settings.max_turnos_historial)
     error: list[str] = []
@@ -494,11 +609,14 @@ async def _turno(svc: Servicios, sistema_id: str, canal: Canal, m: Entrante) -> 
                          recientes=svc.recientes if sistema.consultas_recientes else None,
                          memoria=None, web=web, metricas=svc.metricas,
                          excel=svc.archivos if excel else None, reservar=False)
+    t.dato(duracion_ms=getattr(res, "tiempos", {}).get("total"), llamadas_llm=getattr(res, "llamadas_llm", 0) or None,
+           tools=sorted({ll.nombre[:64] for x in res.nuevos for ll in getattr(x, "llamadas", ())})[:8] or None)
     if not res.completo:
         if lectura:
             lectura.cancel()
         log.info("[%s] turno de canal sin completar (%s %s)", request_id, res.motivo, error)
-        await canal.enviar_texto(m.contacto, FALLO)
+        t.error(Motivo.TURNO_INCOMPLETO, res.motivo)
+        await fallo.enviar_texto(m.contacto, FALLO)
         return
     leidos, uso_lectura = await lectura if lectura else ([], Uso())
     nuevos = [await adj.para_guardar(x, svc.adjuntos, sistema_id, u.usuario_ref, leidos) for x in res.nuevos]
@@ -506,13 +624,19 @@ async def _turno(svc: Servicios, sistema_id: str, canal: Canal, m: Entrante) -> 
                                                 res.uso + uso_lectura, modelo, version, list(generados.values())))
     # El turno ya está persistido: un fallo externo nunca vuelve a ejecutar el modelo.
     await _entregar_archivos(svc, sistema_id, u, canal, m.contacto, list(generados))
-    await canal.enviar_texto(m.contacto, a_whatsapp(res.texto or FALLO)[:MAX_RESPUESTA])
+    if not res.texto:
+        t.error(Motivo.TURNO_INCOMPLETO, "sin_texto")
+    await _como(canal, "respuesta" if res.texto else "fallo").enviar_texto(
+        m.contacto, a_whatsapp(res.texto or FALLO)[:MAX_RESPUESTA])
     if escribe:
         await _ofrecer(svc, sistema_id, canal, u, m.contacto, clave, tarjetas)
 
 
 async def _entregar_archivos(svc: Servicios, sistema_id: str, u: Usuario, canal: Canal,
                             contacto: str, ids: list[str]) -> None:
+    t, info = _traza(), _como(canal, "info")
+    if ids:
+        t.dato(documentos=len(dict.fromkeys(ids)))
     for id_ in dict.fromkeys(ids):
         try:
             archivo = await svc.archivos.obtener(sistema_id, u.usuario_ref, uuid.UUID(id_))
@@ -520,12 +644,14 @@ async def _entregar_archivos(svc: Servicios, sistema_id: str, u: Usuario, canal:
             archivo = None
         if archivo is None:
             log.warning("canal %s: archivo %s no disponible, ajeno o vencido", sistema_id, id_)
-            await canal.enviar_texto(contacto, "No pude adjuntar uno de los archivos: no está disponible o venció.")
+            t.nota(Motivo.ARCHIVO_NO_DISPONIBLE)
+            await info.enviar_texto(contacto, "No pude adjuntar uno de los archivos: no está disponible o venció.")
             continue
         try:
             await canal.enviar_documento(contacto, archivo.datos, archivo.nombre, archivo.tipo_mime)
         except ErrorCanal as e:
             # Un timeout puede ocultar una aceptación: una sola solicitud, sin reintentos.
             log.warning("canal %s: envío de documento sin confirmar (código %s)", sistema_id, e.codigo)
-            await canal.enviar_texto(
+            t.nota(Motivo.DOCUMENTO_SIN_CONFIRMAR, str(e.estado or e.codigo or "") or None)
+            await info.enviar_texto(
                 contacto, f"No pude confirmar el envío de {archivo.nombre}. No lo reintenté automáticamente.")

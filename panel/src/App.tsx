@@ -7,6 +7,7 @@ import { useHash } from '@/lib/hash'
 import { Auditoria } from '@/pages/Auditoria'
 import { Cuenta } from '@/pages/Cuenta'
 import { Login } from '@/pages/Login'
+import { Mensajeria } from '@/pages/Mensajeria'
 import { Sistema } from '@/pages/Sistema'
 import { Sistemas } from '@/pages/Sistemas'
 import { Usuarios } from '@/pages/Usuarios'
@@ -54,6 +55,7 @@ export default function App() {
         <nav className="flex flex-wrap gap-2">
           <Button variant="ghost" onClick={() => ir('/sistemas')}>Sistemas</Button>
           <Button variant="ghost" onClick={() => ir('/metricas')}>Métricas</Button>
+          <Button variant="ghost" onClick={() => ir('/mensajeria')}>Mensajería</Button>
           {yo.rol === 'admin' && <Button variant="ghost" onClick={() => ir('/usuarios')}>Usuarios</Button>}
           {yo.rol === 'admin' && <Button variant="ghost" onClick={() => ir('/auditoria')}>Auditoría</Button>}
         </nav>
@@ -69,6 +71,8 @@ export default function App() {
         <Suspense fallback={null}>
           <Metricas />
         </Suspense>
+      ) : partes[0] === 'mensajeria' ? (
+        <Mensajeria yo={yo} ruta={partes.slice(1)} ir={ir} />
       ) : partes[0] === 'usuarios' && yo.rol === 'admin' ? (
         <Usuarios yo={yo} />
       ) : partes[0] === 'auditoria' && yo.rol === 'admin' ? (

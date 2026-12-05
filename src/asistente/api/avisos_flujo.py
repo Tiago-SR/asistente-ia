@@ -82,7 +82,8 @@ async def _enviar(svc: Servicios, a: Aviso, canal) -> None:
                 miembros = [s.id for s in svc.registro.miembros(sesion)]
                 if sistema is not None and len(await svc.canal_vinculos.activos_de(a.wa_id, miembros)) > 1:
                     salida = ConNombre(canal, sistema.nombre)
-            mid = await _Registrando(salida, svc, sistema_id).enviar_texto(a.wa_id, a.texto or "")
+            mid = await _Registrando(salida, svc, sistema_id, clase="aviso", aviso_id=a.id).enviar_texto(
+                a.wa_id, a.texto or "")
     except ErrorCanal as e:
         if e.no_enviado and a.intentos < MAX_INTENTOS:
             proximo = min(datetime.now(UTC) + _backoff(a.intentos), a.caduca_en)
@@ -142,14 +143,20 @@ async def procesar_uno(svc: Servicios, canal_para: Callable = canal_de) -> bool:
             continue  # espaciado entre envíos, con jitter
         cfg_sesion = svc.registro.sesion_owa(sesion)
         tope_sesion = (cfg_sesion.tope_avisos_sesion if cfg_sesion else None) or TOPE_AVISOS_SESION
-        if (await almacen.enviados_24h(ids, a.wa_id) >= cfg.tope_diario_numero
-                or await almacen.enviados_24h(a.sistema_id) >= cfg.tope_diario_sistema
-                or (invitados and await almacen.enviados_24h(ids) >= tope_sesion)):
-            await almacen.diferir(a.id, ahora + timedelta(seconds=ESPERA_TOPE_S))
-            log.info("avisos %s: tope diario alcanzado, %s queda en espera (destino %s)", a.sistema_id, a.id_evento, _ult4(a.wa_id))
+        if await almacen.enviados_24h(ids, a.wa_id) >= cfg.tope_diario_numero:
+            tope = "tope_numero"
+        elif await almacen.enviados_24h(a.sistema_id) >= cfg.tope_diario_sistema:
+            tope = "tope_sistema"
+        elif invitados and await almacen.enviados_24h(ids) >= tope_sesion:
+            tope = "tope_sesion"
+        else:
+            tope = None
+        if tope:
+            await almacen.diferir(a.id, ahora + timedelta(seconds=ESPERA_TOPE_S), tope)
+            log.info("avisos %s: %s alcanzado, %s queda en espera (destino %s)", a.sistema_id, tope, a.id_evento, _ult4(a.wa_id))
             continue
         if invitados and await _hablando_con_otro(svc, sesion, a):
-            await almacen.diferir(a.id, ahora + timedelta(seconds=ESPERA_CONVERSACION_S))
+            await almacen.diferir(a.id, ahora + timedelta(seconds=ESPERA_CONVERSACION_S), "conversando")
             log.info("avisos %s: %s espera, el destino %s conversa con otro sistema", a.sistema_id, a.id_evento, _ult4(a.wa_id))
             continue
         reclamado = await almacen.reclamar(a.id, LEASE_S)  # otro worker pudo ganarlo
