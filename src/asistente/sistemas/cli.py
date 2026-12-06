@@ -9,6 +9,9 @@
 
 Los comandos de admin piden la contraseña por terminal (o por stdin si no hay TTY); nunca por argumento.
 
+Las sesiones de mensajería (OpenWA) se configuran solo desde el panel: `importar-yaml` rechaza un sistema con
+`canal_mensajeria` OpenWA y `exportar-yaml` emite su `{proveedor: openwa, sesion, prefijo, …}` sin la sesión.
+
 Necesitan `ASISTENTE_DATABASE_URL` y, para secretos, `ASISTENTE_CLAVES_MAESTRAS` (`kid:base64[,kid:base64]`).
 """
 
@@ -30,12 +33,12 @@ from asistente.store.admin import ROLES, AdminSql, ErrorAdmin
 def _parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="asistente.sistemas.cli", description=__doc__.split("\n")[0])
     sub = p.add_subparsers(dest="comando", required=True)
-    i = sub.add_parser("importar-yaml", help="carga el YAML en la BD, cifrando los secretos del entorno")
+    i = sub.add_parser("importar-yaml", help="carga el YAML en la BD, cifrando los secretos del entorno (sin canales OpenWA: desde el panel)")
     i.add_argument("ruta", nargs="?", default=os.environ.get("ASISTENTE_SISTEMAS_PATH", "/config/sistemas.yaml"))
     i.add_argument("--reemplazar", action="store_true", help="sobrescribe si la BD ya tiene sistemas")
-    e = sub.add_parser("exportar-yaml", help="vuelca el registro como YAML, sin secretos")
+    e = sub.add_parser("exportar-yaml", help="vuelca el registro como YAML, sin secretos ni sesiones de mensajería")
     e.add_argument("ruta", nargs="?", help="archivo de salida (por defecto, la salida estándar)")
-    sub.add_parser("rotar-clave", help="re-cifra los secretos con la primera clave maestra")
+    sub.add_parser("rotar-clave", help="re-cifra los secretos (de sistemas y sesiones) con la primera clave maestra")
     sub.add_parser("generar-clave", help="imprime una clave maestra nueva (base64)")
     c = sub.add_parser("crear-admin", help="crea un usuario del panel (el primero se crea siempre por aquí)")
     c.add_argument("email")

@@ -13,6 +13,14 @@ Reglas que protegen el acceso a terceros:
   llama, no una que enviemos a esa URL. Con avisos habilitados, `token_avisos` es obligatorio (`faltan_secretos`).
 - los secretos se escriben, nunca se devuelven: solo `configurado`, huella y fecha.
 - la auditoría guarda la config sin secretos y, de los secretos, solo qué campos cambiaron.
+
+Sesión de mensajería (`whatsapp/openwa-sesion-entidad-plan.md`): `canal_mensajeria.{sesion, prefijo}` va a las
+columnas `canal_sesion_id`/`canal_prefijo`, que la BD valida (FK, CHECK e índice único). Antes de escribir, un SELECT da
+el error con nombre (`sesion_inexistente`, `prefijo_repetido`, `id_en_uso`); si igual choca (una carrera), el
+`IntegrityError` se traduce por el nombre de la restricción. Cambiar de número (dejar la sesión X por otra, por Meta o
+por ninguno, o pasar de Meta a una sesión) desactiva los vínculos del sistema y exige `confirmar`.
+La sesión de destino se bloquea (`FOR KEY SHARE`) ANTES que la fila del sistema: así una edición nunca se cruza en
+deadlock con `eliminar_sesion` (que bloquea la sesión y después mira sus miembros).
 """
 
 import re
@@ -20,7 +28,7 @@ from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 
 from pydantic import ValidationError
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, func, or_, select, text, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -33,10 +41,17 @@ from asistente.sistemas.registro import (
     secretos_canal,
     validar_sistema,
 )
-from asistente.sistemas.registro_bd import config_json, incrementar_version
+from asistente.sistemas.registro_bd import (
+    columnas_canal,
+    config_de_fila,
+    config_json,
+    incrementar_version,
+)
 from asistente.store.models import (
     Accion,
     AdminAuditoria,
+    CanalSesion,
+    CanalVinculo,
     SistemaRegistro,
     SistemaSecreto,
     ToolEstado,
@@ -75,10 +90,9 @@ def _auditar(s: AsyncSession, actor: str, accion: str, objetivo: str, *,
     s.add(AdminAuditoria(actor=actor, accion=accion, objetivo=objetivo, antes=antes, despues=despues, ip=ip))
 
 
-async def _bloquear(s: AsyncSession, sistema_id: str) -> SistemaRegistro:
-    fila = (await s.execute(
-        select(SistemaRegistro).where(SistemaRegistro.id == sistema_id).with_for_update()
-    )).scalar_one_or_none()
+async def _bloquear(s: AsyncSession, sistema_id: str, *, bloquear: bool = True) -> SistemaRegistro:
+    q = select(SistemaRegistro).where(SistemaRegistro.id == sistema_id).execution_options(populate_existing=True)
+    fila = (await s.execute(q.with_for_update() if bloquear else q)).scalar_one_or_none()
     if fila is None:
         raise ErrorEscritura(404, "sistema_inexistente")
     return fila
@@ -122,8 +136,78 @@ async def destructivas_hora(sesiones: async_sessionmaker[AsyncSession], sistema_
 
 
 def _config_visible(f: SistemaRegistro) -> dict:
-    """La configuración editable: lo mismo que acepta el PUT (sin `id`, `tool_estado` ni secretos)."""
-    return {**f.config, "nombre": f.nombre, "habilitado": f.habilitado}
+    """La configuración editable: lo mismo que acepta el PUT (sin `id`, `tool_estado` ni secretos), con la membresía
+    en la sesión de mensajería desde las columnas: un GET→PUT sin cambios es idempotente."""
+    config = config_de_fila(f)
+    config.pop("id")
+    return config
+
+
+def restriccion(e: IntegrityError) -> str:
+    """El nombre de la restricción que falló (asyncpg lo trae en la causa del error del adaptador)."""
+    for x in (e.orig, getattr(e.orig, "__cause__", None)):
+        if (nombre := getattr(x, "constraint_name", None)):
+            return nombre
+    return ""
+
+
+def _traducir(e: IntegrityError) -> ErrorEscritura:
+    nombre = restriccion(e)
+    if nombre == "sistema_pkey":
+        return ErrorEscritura(409, "sistema_existente")
+    if nombre == "fk_sistema_canal_sesion":
+        return ErrorEscritura(422, "sesion_inexistente")
+    if nombre == "ux_sistema_canal_prefijo":
+        return ErrorEscritura(409, "prefijo_repetido")
+    if nombre.startswith("ck_sistema_"):
+        return ErrorEscritura(422, "config_invalida", {"restriccion": nombre})
+    raise e
+
+
+async def bloquear_id(s: AsyncSession, id_: str) -> None:
+    """Serializa las altas de sistemas y sesiones con el mismo id (decisión 12: no pueden coincidir; la BD no lo
+    impide entre dos tablas). Se libera al terminar la transacción."""
+    await s.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(:k, 0))"), {"k": f"id_canal:{id_}"})
+
+
+async def _id_en_uso(s: AsyncSession, sistema_id: str) -> bool:
+    """¿Es el id (o la ruta heredada) de una sesión? Sesiones y sistemas comparten las claves del canal (decisión 12)."""
+    return (await s.execute(select(CanalSesion.id).where(
+        or_(CanalSesion.id == sistema_id, CanalSesion.ruta_heredada == sistema_id)))).first() is not None
+
+
+async def _verificar_canal(s: AsyncSession, sistema_id: str, sesion: str | None, prefijo: str | None) -> None:
+    """Errores con nombre antes de escribir. Bloquea la sesión de destino (`FOR KEY SHARE`, lo mismo que tomará la FK)
+    antes que la fila del sistema."""
+    if sesion is None:
+        return
+    if (await s.execute(select(CanalSesion.id).where(CanalSesion.id == sesion)
+                        .with_for_update(read=True, key_share=True))).first() is None:
+        raise ErrorEscritura(422, "sesion_inexistente")
+    otro = (await s.execute(select(SistemaRegistro.id).where(
+        SistemaRegistro.canal_prefijo == prefijo, SistemaRegistro.id != sistema_id))).scalar()
+    if otro is not None:
+        raise ErrorEscritura(409, "prefijo_repetido", {"sistema": otro})
+
+
+def _numero(f: SistemaRegistro | None) -> tuple[str, str] | None:
+    """El «número» del sistema: ("sesion", id) con OpenWA, ("meta", phone_number_id) con Meta, None sin canal."""
+    if f is None:
+        return None
+    if f.canal_sesion_id is not None:
+        return "sesion", f.canal_sesion_id
+    cm = f.config.get("canal_mensajeria") or {}
+    return ("meta", str(cm.get("phone_number_id"))) if cm.get("proveedor") == "meta" else None
+
+
+async def vinculos_activos(s: AsyncSession, sistema_id: str) -> int:
+    return (await s.execute(select(func.count()).select_from(CanalVinculo).where(
+        CanalVinculo.sistema_id == sistema_id, CanalVinculo.activo.is_(True)))).scalar_one()
+
+
+async def contar_vinculos(sesiones: async_sessionmaker[AsyncSession], sistema_id: str) -> int:
+    async with sesiones() as s:
+        return await vinculos_activos(s, sistema_id)
 
 
 def _vista(f: SistemaRegistro, secretos: Mapping[str, SistemaSecreto], tools: Mapping[str, bool]) -> dict:
@@ -161,9 +245,15 @@ async def listar(sesiones: async_sessionmaker[AsyncSession]) -> list[dict]:
     por: dict[str, set[str]] = {}
     for sid, campo in campos:
         por.setdefault(sid, set()).add(campo)
-    return [{"id": f.id, "nombre": f.nombre, "habilitado": f.habilitado, "version": f.version,
-             "base_url": f.config.get("base_url"), "secretos": sorted(por.get(f.id, set())),
-             "actualizado_en": f.actualizado_en.isoformat() if f.actualizado_en else None} for f in filas]
+    salida = []
+    for f in filas:
+        config = config_de_fila(f)
+        cm = config.get("canal_mensajeria") or {}
+        salida.append({"id": f.id, "nombre": f.nombre, "habilitado": f.habilitado, "version": f.version,
+                       "base_url": config.get("base_url"), "secretos": sorted(por.get(f.id, set())),
+                       "canal": {k: cm[k] for k in ("proveedor", "sesion", "prefijo") if k in cm} or None,
+                       "actualizado_en": f.actualizado_en.isoformat() if f.actualizado_en else None})
+    return salida
 
 
 async def leer(sesiones: async_sessionmaker[AsyncSession], sistema_id: str) -> dict:
@@ -182,30 +272,38 @@ async def crear_sistema(sesiones: async_sessionmaker[AsyncSession], config: Mapp
     if RESERVADOS - {"id"} & set(config):
         raise ErrorEscritura(422, "campo_reservado")
     sistema = _validar({**config, "habilitado": False})
-    try:
-        async with sesiones() as s, s.begin():
-            if await s.get(SistemaRegistro, sistema.id) is not None:
-                raise ErrorEscritura(409, "sistema_existente")
-            fila = SistemaRegistro(id=sistema.id, nombre=sistema.nombre, habilitado=False,
-                                   config=config_json(sistema), version=1, actualizado_por=por)
-            s.add(fila)
-            await incrementar_version(s)
-            _auditar(s, por, "sistema_crear", sistema.id, despues=_config_visible(fila), ip=ip)
+    sesion, prefijo = columnas_canal(sistema)
+    async with sesiones() as s, s.begin():
+        await bloquear_id(s, sistema.id)
+        await _verificar_canal(s, sistema.id, sesion, prefijo)
+        if await s.get(SistemaRegistro, sistema.id) is not None:
+            raise ErrorEscritura(409, "sistema_existente")
+        if await _id_en_uso(s, sistema.id):
+            raise ErrorEscritura(409, "id_en_uso")
+        fila = SistemaRegistro(id=sistema.id, nombre=sistema.nombre, habilitado=False,
+                               config=config_json(sistema), version=1, actualizado_por=por,
+                               canal_sesion_id=sesion, canal_prefijo=prefijo)
+        s.add(fila)
+        try:
             await s.flush()
-            await s.refresh(fila)
-            return _vista(fila, {}, {})
-    except IntegrityError:
-        raise ErrorEscritura(409, "sistema_existente") from None
+        except IntegrityError as e:
+            raise _traducir(e) from None
+        await incrementar_version(s)
+        _auditar(s, por, "sistema_crear", sistema.id, despues=_config_visible(fila), ip=ip)
+        await s.flush()
+        await s.refresh(fila)
+        return _vista(fila, {}, {})
 
 
 async def actualizar_sistema(
     sesiones: async_sessionmaker[AsyncSession], cifrador: Cifrador | None, sistema_id: str, cuerpo: Mapping,
     version: int, *, token_manifiesto: str | None = None, llm_api_key: str | None = None,
     auth_hs256: str | None = None, token_canal: str | None = None, token_avisos: str | None = None,
-    token_avisos_anterior: str | None = None, por: str, ip: str | None = None,
+    token_avisos_anterior: str | None = None, confirmar: bool = False, por: str, ip: str | None = None,
 ) -> dict:
     """PUT de la configuración completa (no un parche) con control de `version`. Los secretos que lleguen se
-    cifran en la misma transacción; ver las reglas de `base_url` y `llm.base_url` en la cabecera del módulo."""
+    cifran en la misma transacción; ver las reglas de `base_url` y `llm.base_url` y la del cambio de número en la
+    cabecera del módulo."""
     if RESERVADOS & set(cuerpo):
         raise ErrorEscritura(422, "campo_reservado")
     nuevos = {c: v for c, v in (("token_manifiesto", token_manifiesto), ("llm_api_key", llm_api_key),
@@ -218,12 +316,30 @@ async def actualizar_sistema(
         raise ErrorEscritura(503, "sin_claves_maestras")
 
     async with sesiones() as s, s.begin():
+        sistema = _validar({**cuerpo, "id": sistema_id})
+        sesion, prefijo = columnas_canal(sistema)
+        # Existencia y versión primero (sin bloquear): un PUT viejo responde 404/409 antes que un error de canal.
+        _exigir_version(await _bloquear(s, sistema_id, bloquear=False), version)
+        await _verificar_canal(s, sistema_id, sesion, prefijo)
         fila = await _bloquear(s, sistema_id)
         _exigir_version(fila, version)
         presentes = await _secretos(s, sistema_id)
         tools = await _tools(s, sistema_id)
         antes = _config_visible(fila)
         sistema = _validar({**cuerpo, "id": sistema_id, "tool_estado": tools})
+        numero_antes = _numero(fila)
+        if sistema.canal_mensajeria is not None and sistema.canal_mensajeria.proveedor == "meta" \
+                and await _id_en_uso(s, sistema_id):  # su id es una ruta de sesión: no puede ser también Meta
+            raise ErrorEscritura(409, "id_en_uso")
+        numero_despues = ("sesion", sesion) if sesion else ("meta", sistema.canal_mensajeria.phone_number_id) \
+            if sistema.canal_mensajeria is not None and sistema.canal_mensajeria.proveedor == "meta" else None
+        # Dejar la sesión X (por otra, por Meta o por ninguno) o pasar de Meta a una sesión (decisiones 6 y 11).
+        tipo_antes = numero_antes[0] if numero_antes else None
+        cambio_de_numero = (tipo_antes == "sesion" and numero_despues != numero_antes) or (
+            tipo_antes == "meta" and numero_despues is not None and numero_despues[0] == "sesion")
+        activos = await vinculos_activos(s, sistema_id) if cambio_de_numero else 0
+        if cambio_de_numero and not confirmar:
+            raise ErrorEscritura(409, "cambio_de_sesion", {"vinculos_activos": activos})
 
         url_antes = antes.get("base_url")
         llm_antes = (antes.get("llm") or {}).get("base_url")
@@ -251,8 +367,19 @@ async def actualizar_sistema(
             raise ErrorEscritura(409, "faltan_secretos", {"faltan": faltan})
 
         fila.nombre, fila.habilitado, fila.config = sistema.nombre, sistema.habilitado, config_json(sistema)
+        fila.canal_sesion_id, fila.canal_prefijo = sesion, prefijo
         fila.version += 1
         fila.actualizado_por, fila.actualizado_en = por, func.now()
+        try:
+            await s.flush()
+        except IntegrityError as e:
+            raise _traducir(e) from None
+        if cambio_de_numero:  # otro número de WhatsApp: hay que volver a vincular desde el nuevo
+            await s.execute(update(CanalVinculo).where(CanalVinculo.sistema_id == sistema_id,
+                                                       CanalVinculo.activo.is_(True)).values(activo=False))
+            _auditar(s, por, "vinculos_desactivados", sistema_id,
+                     despues={"motivo": "cambio_de_sesion", "cantidad": activos,
+                              "antes": numero_antes[1] if numero_antes else None, "despues": sesion}, ip=ip)
         borrados = sorted(c for c in borrar if c in presentes)
         if borrados:
             await s.execute(delete(SistemaSecreto).where(

@@ -14,7 +14,7 @@ from urllib.parse import quote
 import httpx
 
 from asistente.core.canales.base import Entrante, ErrorCanal, EstadoEnvio
-from asistente.core.canales.config import SECRETOS_CANAL, CanalOpenWAConfig
+from asistente.core.canales.config import SECRETOS_SESION, SesionOpenWAConfig
 from asistente.core.canales.entorno import marcar_mensaje
 
 MAX_TEXTO = 4096
@@ -33,7 +33,7 @@ class CanalOpenWA:
     tiene_botones = False
     tiene_documentos = True
 
-    def __init__(self, cfg: CanalOpenWAConfig, api_key: str, webhook_secret: str,
+    def __init__(self, cfg: SesionOpenWAConfig, api_key: str, webhook_secret: str,
                  http: httpx.AsyncClient | None = None, *, timeout_s: float = 20.0) -> None:
         self._cfg = cfg
         self._api_key, self._secret = api_key, webhook_secret
@@ -42,10 +42,10 @@ class CanalOpenWA:
         self._timeout = httpx.Timeout(timeout_s, connect=5.0)
 
     @classmethod
-    def crear(cls, cfg: CanalOpenWAConfig, secreto: Callable[[str], str | None],
+    def crear(cls, cfg: SesionOpenWAConfig, secreto: Callable[[str], str | None],
               http: httpx.AsyncClient | None) -> "CanalOpenWA | None":
-        """None si falta algún secreto. Sin `webhook_secret` OpenWA no firma: ese canal no se activa."""
-        valores = [secreto(c) for c in SECRETOS_CANAL["openwa"]]
+        """El canal de una sesión. None si falta algún secreto: sin `webhook_secret` OpenWA no firma."""
+        valores = [secreto(c) for c in SECRETOS_SESION]
         return cls(cfg, *valores, http) if all(valores) else None  # type: ignore[arg-type]
 
     # --- webhook ---

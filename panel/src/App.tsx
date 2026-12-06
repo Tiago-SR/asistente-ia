@@ -8,6 +8,8 @@ import { Auditoria } from '@/pages/Auditoria'
 import { Cuenta } from '@/pages/Cuenta'
 import { Login } from '@/pages/Login'
 import { Mensajeria } from '@/pages/Mensajeria'
+import { Sesion } from '@/pages/Sesion'
+import { Sesiones } from '@/pages/Sesiones'
 import { Sistema } from '@/pages/Sistema'
 import { Sistemas } from '@/pages/Sistemas'
 import { Usuarios } from '@/pages/Usuarios'
@@ -56,6 +58,7 @@ export default function App() {
           <Button variant="ghost" onClick={() => ir('/sistemas')}>Sistemas</Button>
           <Button variant="ghost" onClick={() => ir('/metricas')}>Métricas</Button>
           <Button variant="ghost" onClick={() => ir('/mensajeria')}>Mensajería</Button>
+          {yo.rol === 'admin' && <Button variant="ghost" onClick={() => ir('/sesiones')}>Sesiones</Button>}
           {yo.rol === 'admin' && <Button variant="ghost" onClick={() => ir('/usuarios')}>Usuarios</Button>}
           {yo.rol === 'admin' && <Button variant="ghost" onClick={() => ir('/auditoria')}>Auditoría</Button>}
         </nav>
@@ -77,6 +80,8 @@ export default function App() {
         <Usuarios yo={yo} />
       ) : partes[0] === 'auditoria' && yo.rol === 'admin' ? (
         <Auditoria />
+      ) : partes[0] === 'sesiones' && yo.rol === 'admin' ? (
+        partes[1] ? <Sesion key={partes[1]} id={partes[1]} yo={yo} ir={ir} /> : <Sesiones yo={yo} ir={ir} />
       ) : partes[0] === 'sistemas' && partes[1] ? (
         <Sistema key={partes[1]} id={partes[1]} yo={yo} ir={ir} />
       ) : (

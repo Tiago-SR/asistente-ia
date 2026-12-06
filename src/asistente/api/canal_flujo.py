@@ -48,7 +48,7 @@ MAX_RESPUESTA = 4096  # tope de un mensaje de texto de WhatsApp
 _VINCULAR = re.compile(r"^\s*vincular\s+([A-Za-z0-9-]{4,40})\s*$", re.IGNORECASE)
 _BOTON = re.compile(r"^(ok|no):([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}):([0-9a-f]{16})$")
 _OPCION = re.compile(r"^\s*([12])\s*$")  # 1 = confirmar, 2 = cancelar (canales sin botones)
-_CAMBIAR = re.compile(r"^\s*cambiar(?:\s+([A-Za-z]{2,8}))?\s*$", re.IGNORECASE)  # sesión compartida
+_CAMBIAR = re.compile(r"^\s*cambiar(?:\s+([A-Za-z]{2,8}))?\s*$", re.IGNORECASE)  # sesión con 2+ vínculos
 VENCIDA = "Esa propuesta ya no está vigente. Pedímela de nuevo si todavía la querés."
 NO_CONFIRMADA = "No pude confirmar la acción. No se guardó nada."
 _NS = uuid.UUID("6f1f5f0e-7d52-4d0e-9c4f-2a1f0a7c9b11")
@@ -114,9 +114,9 @@ _SIN_TRAZA = _Nada()
 
 
 async def procesar(svc: Servicios, sistema_id: str, canal: Canal, m: Entrante, *, sesion: str | None = None) -> None:
-    """Un mensaje para `sistema_id`. Con `sesion` lo llama `enrutar` (sesión OpenWA compartida): la entrada ya se contó
-    con la clave de la sesión y el candado del número ya está tomado; el cupo de vincular también es de la sesión, así
-    que alternar prefijos no multiplica los intentos."""
+    """Un mensaje para `sistema_id`. Desde el webhook, solo para Meta (un sistema, una ruta). Con `sesion` lo llama
+    `enrutar` (sesión de mensajería): la entrada ya se contó con la clave de la sesión y el candado del número ya está
+    tomado; el cupo de vincular también es de la sesión, así que alternar prefijos no multiplica los intentos."""
     if svc.canal_vinculos is None:
         return
     async with trazar(svc, sesion or sistema_id, m) as t:
@@ -155,36 +155,47 @@ async def _procesar(svc: Servicios, sistema_id: str, canal: Canal, m: Entrante, 
 
 
 def prefijo_de(sistema) -> str | None:
-    """Prefijo de vinculación del sistema (sesión OpenWA compartida)."""
+    """Prefijo de vinculación del sistema en su sesión de mensajería."""
     return getattr(sistema.canal_mensajeria, "prefijo", None) if sistema is not None else None
 
 
 async def enrutar(svc: Servicios, sesion: str, canal: Canal, m: Entrante) -> None:
-    """Entrada de una sesión OpenWA compartida (`whatsapp/openwa-sesion-compartida-plan.md`). `sesion` es el id del
-    dueño: con él se cuentan la entrada y el cupo de vincular, y se toma el candado del número (lo mismo que hoy para
-    el dueño). Decide UN destino por mensaje:
-    - `VINCULAR <PREFIJO>-…` va solo al sistema de ese prefijo; sin prefijo conocido, silencio y ninguna llamada (el
-      código nunca se reparte: revelaría el número a un sistema ajeno y multiplicaría la fuerza bruta);
+    """Entrada de una sesión de mensajería (OpenWA), con uno o varios miembros (`whatsapp/openwa-sesion-entidad-plan.md`).
+    Con el id de la sesión se cuentan la entrada y el cupo de vincular, y se toma el candado del número (el mismo que
+    los avisos). Decide UN destino por mensaje, entre los miembros habilitados:
+    - `VINCULAR <PREFIJO>-…` con el prefijo de un sistema va solo a ese sistema, y solo si es miembro de ESTA sesión;
+      sin prefijo, o con uno que no es de ningún sistema, va al único miembro si hay uno solo; si no, silencio y
+      ninguna llamada (el código nunca se reparte: revelaría el número a un sistema ajeno y multiplicaría la fuerza
+      bruta);
     - lo demás va al sistema activo del número (último elegido); con 2+ vínculos, `CAMBIAR <PREFIJO>` lo cambia y cada
-      respuesta lleva el nombre del sistema. Solo cuentan los sistemas habilitados."""
+      respuesta lleva el nombre del sistema."""
     if svc.canal_vinculos is None:
         return
     async with trazar(svc, sesion, m) as t:
         await _enrutar(svc, sesion, canal, m, t)
 
 
+def _destino_vincular(svc: Servicios, miembros: dict, codigo: str) -> str | None:
+    prefijo = codigo.split("-", 1)[0].upper() if "-" in codigo else ""
+    dueno = svc.registro.sistema_por_prefijo(prefijo) if prefijo else None
+    if dueno is not None:  # el prefijo es de un sistema: solo él, y solo si es miembro habilitado de esta sesión
+        return dueno if dueno in miembros else None
+    return next(iter(miembros)) if len(miembros) == 1 else None
+
+
 async def _enrutar(svc: Servicios, sesion: str, canal: Canal, m: Entrante, t: Traza) -> None:
+    miembros = {s.id: s for s in svc.registro.miembros(sesion)}
+    if len(miembros) == 1:  # los descartes quedan con el sistema (registro por sistema), como sin sesión compartida
+        t.destino(next(iter(miembros)))
     if not await _cupo(svc, sesion, m.contacto, "entrada", 20, 300, 600, 10000):
         t.descartar(Motivo.CUPO_ENTRADA)
         return
-    miembros = {s.id: s for s in svc.registro.miembros(sesion)}
     try:
         async with candado(sesion, m.contacto):
             cod = _VINCULAR.match(m.texto or "") if m.tipo == "texto" else None
             if cod:
                 t.tipo = "vincular"
-                prefijo = cod.group(1).split("-", 1)[0].upper() if "-" in cod.group(1) else ""
-                destino = next((i for i, s in miembros.items() if prefijo_de(s) == prefijo), None)
+                destino = _destino_vincular(svc, miembros, cod.group(1))
                 if destino is not None:
                     await procesar(svc, destino, canal, m, sesion=sesion)
                 else:  # el código nunca se guarda, tampoco su prefijo
@@ -275,7 +286,7 @@ class _Registrando:
         if t is None and getattr(self._svc, "canal_eventos", None) is None:
             return
         await registrar_salida(
-            self._svc, sesion=t.sesion if t else self._svc.registro.clave_sesion(self._sistema_id),
+            self._svc, sesion=t.sesion if t else (self._svc.registro.clave_sesion(self._sistema_id) or self._sistema_id),
             sistema_id=None if self._de_sesion else self._sistema_id, contacto=contacto,
             tipo=self._clase or tipo, resultado=resultado, motivo=motivo, codigo=codigo, mensaje_id=mid,
             aviso_id=self._aviso_id)
@@ -354,12 +365,12 @@ def _boton_id(clave: str, decision: str, accion_id: str, contacto: str) -> str:
 
 
 def _clave(svc: Servicios, sistema_id: str) -> str | None:
-    """Con qué se firman las confirmaciones: el secreto de la App (Meta) o el del webhook (OpenWA). Un invitado de una
-    sesión OpenWA no tiene secretos `owa_*`: usa los de la sesión de su dueño."""
-    dueno = getattr(getattr(svc.registro.obtener(sistema_id), "canal_mensajeria", None), "sesion_de", None)
-    if dueno:
-        return svc.registro.secreto_sesion(dueno, "owa_webhook_secret")
-    return svc.registro.secreto(sistema_id, "wa_app_secret") or svc.registro.secreto(sistema_id, "owa_webhook_secret")
+    """Con qué se firman las confirmaciones: el secreto de la App (Meta) o el del webhook de la sesión (OpenWA; solo
+    habilita `escribe`: el `1`/`2` no lleva firma)."""
+    sesion = svc.registro.clave_sesion(sistema_id)
+    if sesion is not None:
+        return svc.registro.secreto_sesion(sesion, "owa_webhook_secret")
+    return svc.registro.secreto(sistema_id, "wa_app_secret")
 
 
 def conv_id_de(sistema_id: str, usuario_ref: str, contacto: str) -> uuid.UUID:

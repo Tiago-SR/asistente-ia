@@ -13,7 +13,7 @@ import pytest
 
 from asistente.core import canales
 from asistente.core.canales.base import ErrorCanal
-from asistente.core.canales.config import CanalMetaConfig, CanalOpenWAConfig
+from asistente.core.canales.config import CanalMetaConfig, CanalOpenWAConfig, SesionOpenWAConfig
 from asistente.core.canales.meta import CanalMeta
 from asistente.core.canales.openwa import CanalOpenWA
 from asistente.sistemas.registro import Sistema, secretos_canal
@@ -224,7 +224,7 @@ async def test_numero_ajeno_estado_y_basura(wa, monkeypatch):
 
 # --- proveedor OpenWA ---
 
-OWA = CanalOpenWAConfig(proveedor="openwa", base_url="http://openwa:2785", session_id="s1")
+OWA = SesionOpenWAConfig(proveedor="openwa", base_url="http://openwa:2785", session_id="s1")
 
 
 def _owa(handler=None) -> CanalOpenWA:
@@ -283,10 +283,10 @@ async def test_openwa_enviar_probar_y_medio(monkeypatch):
 
 
 def test_openwa_admite_acciones_y_valida_url():
-    assert CanalOpenWAConfig(proveedor="openwa", base_url="http://x", session_id="s", acciones=("crear_nota",))
+    assert CanalOpenWAConfig(proveedor="openwa", sesion="s1", prefijo="FST", acciones=("crear_nota",))
     with pytest.raises(ValueError):
-        CanalOpenWAConfig(proveedor="openwa", base_url="ftp://x", session_id="s")
-    assert secretos_canal({"canal_mensajeria": {"proveedor": "openwa"}}) == ("owa_api_key", "owa_webhook_secret")
+        SesionOpenWAConfig(proveedor="openwa", base_url="ftp://x", session_id="s")
+    assert secretos_canal({"canal_mensajeria": {"proveedor": "openwa"}}) == ()  # los owa_* son de la sesión
 
 
 async def test_openwa_documento_xlsx(monkeypatch):

@@ -157,14 +157,21 @@ class RegistroCanal:
                 return total
 
     async def purgar(self, sistema_id: str, retencion_dias: int) -> int:
-        """Lo del sistema y, si es dueño de una sesión, lo de la sesión sin sistema, a `min(14, retención)`."""
+        """Lo del sistema a `min(14, retención)` (con Meta, también lo de su ruta sin sistema)."""
         limite = datetime.now(UTC) - timedelta(days=max(1, min(RETENCION_DIAS, retencion_dias)))
         return await self._borrar(CanalEvento.creado_en < limite, or_(
             CanalEvento.sistema_id == sistema_id,
             and_(CanalEvento.sistema_id.is_(None), CanalEvento.sesion_id == sistema_id)))
 
+    async def purgar_sesion(self, sesion_id: str, retencion_dias: int) -> int:
+        """Lo de una sesión de mensajería que no es de ningún sistema (CAMBIAR, prefijo desconocido, sin vínculo con
+        2+ miembros), a `min(14, retención)` del miembro con menor retención."""
+        limite = datetime.now(UTC) - timedelta(days=max(1, min(RETENCION_DIAS, retencion_dias)))
+        return await self._borrar(CanalEvento.creado_en < limite, CanalEvento.sistema_id.is_(None),
+                                  CanalEvento.sesion_id == sesion_id)
+
     async def purgar_viejos(self) -> int:
-        """Tope global (sistemas dados de baja, sesiones sin dueño en el registro) y el contador de firmas."""
+        """Tope global (sistemas dados de baja, sesiones sin miembros en el registro) y el contador de firmas."""
         limite = datetime.now(UTC) - timedelta(days=RETENCION_DIAS)
         n = await self._borrar(CanalEvento.creado_en < limite)
         async with self._sesiones.begin() as s:

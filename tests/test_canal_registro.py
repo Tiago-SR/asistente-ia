@@ -1,6 +1,6 @@
 # ruff: noqa: F811  (se reutilizan fixtures por importación)
 """Registro operativo del canal (panel → Mensajería): una fila por mensaje, con su desenlace y motivo, sin contenido.
-`mock-a` es el dueño de la sesión OpenWA y `mock-b` un invitado (prefijo PAT), como en `test_sesion_compartida.py`."""
+`mock-a` (FST) y `mock-b` (PAT) son miembros de la sesión `s1`, como en `test_sesion_compartida.py`."""
 
 import json
 import uuid
@@ -20,7 +20,7 @@ from asistente.servicios import LLMNoConfigurado
 from asistente.store.canal_eventos import RegistroCanal
 from asistente.store.models import CanalEvento, CanalVinculo
 from test_api import construir_app, llm, sesiones  # noqa: F401
-from test_sesion_compartida import TA, _aviso, _numero, _webhook, mundo  # noqa: F401
+from test_sesion_compartida import SESION, TA, _aviso, _numero, _webhook, mundo  # noqa: F401
 
 CLAVE = b"k" * 32
 
@@ -34,7 +34,7 @@ async def reg(mundo):
 
 async def _msg(m, t: str, wa: str, tipo: str = "texto") -> str:
     mid = "w" + uuid.uuid4().hex
-    await enrutar(m.svc, "mock-a", m.salida, Entrante(id=mid, contacto=wa, tipo=tipo, texto=t))
+    await enrutar(m.svc, SESION, m.salida, Entrante(id=mid, contacto=wa, tipo=tipo, texto=t))
     return mid
 
 
@@ -59,7 +59,7 @@ async def test_mensaje_normal_entrada_procesada_y_salidas_atadas(reg):
     mid = await _msg(reg, "hola", wa)
     e = await _entrada(reg, mid)
     assert (e.sesion_id, e.sistema_id, e.tipo, e.medio, e.resultado, e.motivo) == (
-        "mock-a", "mock-b", "mensaje", "texto", "procesado", None)
+        SESION, "mock-b", "mensaje", "texto", "procesado", None)
     assert e.contacto_ult4 == wa[-4:] and e.contacto_hmac != wa and e.request_id
     assert e.detalle["largo"] == 4 and "duracion_ms" in e.detalle
     salidas = [f for f in await _filas(reg, wa) if f.respuesta_a == mid]
@@ -103,7 +103,7 @@ async def test_cambiar_es_de_la_sesion(reg):
     e = await _entrada(reg, mid)
     assert (e.tipo, e.sistema_id, e.resultado) == ("cambiar", None, "procesado")
     (s,) = [f for f in await _filas(reg, wa) if f.respuesta_a == mid]
-    assert (s.tipo, s.sistema_id, s.sesion_id) == ("cambiar", None, "mock-a")
+    assert (s.tipo, s.sistema_id, s.sesion_id) == ("cambiar", None, SESION)
 
 
 @pytest.mark.parametrize(("respuesta", "motivo", "resultado"), [
@@ -153,7 +153,7 @@ async def test_envio_que_falla_se_registra(reg):
 
     mid = "w" + uuid.uuid4().hex
     reg.llm.usar(texto("x"))
-    await enrutar(reg.svc, "mock-a", Caida(), Entrante(id=mid, contacto=wa, tipo="texto", texto="hola"))
+    await enrutar(reg.svc, SESION, Caida(), Entrante(id=mid, contacto=wa, tipo="texto", texto="hola"))
     e = await _entrada(reg, mid)
     assert (e.resultado, e.motivo, e.codigo) == ("error", "error_envio", "500")
     (s,) = [f for f in await _filas(reg, wa) if f.respuesta_a == mid]
@@ -179,9 +179,16 @@ async def test_sin_instrumentar_queda_sin_respuesta_y_excepcion_es_error(reg, mo
     assert (e.resultado, e.motivo) == ("error", "error_inesperado")
 
 
-async def test_sesion_propia_sin_invitados(reg):
-    """Un sistema con sesión propia (sin `enrutar`) registra igual, con la sesión = su id."""
-    reg.registrar(invitado={})
+async def test_sesion_de_un_solo_miembro_el_descarte_queda_con_el_sistema(reg):
+    """Con un solo miembro habilitado el destino se fija al empezar: el descarte aparece en el registro del sistema."""
+    reg.registrar(b_canal={})
+    wa = _numero()
+    e = await _entrada(reg, await _msg(reg, "hola", wa))
+    assert (e.sesion_id, e.sistema_id, e.motivo) == (SESION, "mock-a", "sin_vinculo")
+
+
+async def test_meta_registra_con_la_sesion_igual_al_sistema(reg):
+    """`procesar` directo (Meta): la sesión es el propio sistema."""
     wa = _numero()
     mid = "w" + uuid.uuid4().hex
     await procesar(reg.svc, "mock-a", reg.salida, Entrante(id=mid, contacto=wa, tipo="texto", texto="hola"))
@@ -203,14 +210,15 @@ async def test_webhook_cuenta_reenvios_y_firmas_invalidas(reg, monkeypatch):
     wa = _numero()
     cuerpo, firma = _webhook(wa)
     mid = json.loads(cuerpo)["data"]["id"]
-    await reg.svc.canal_eventos.abrir_entrada("mock-a", mid, wa, "mensaje", "texto")  # lo que haría `enrutar`
+    await reg.svc.canal_eventos.abrir_entrada(SESION, mid, wa, "mensaje", "texto")  # lo que haría `enrutar`
+    ruta = f"/canal/sesion/{SESION}/webhook"
     for _ in range(2):  # el original y un reenvío
-        assert (await reg.api.post("/canal/mock-a/webhook", content=cuerpo, headers=firma)).status_code == 200
+        assert (await reg.api.post(ruta, content=cuerpo, headers=firma)).status_code == 200
     assert (await _entrada(reg, mid)).reenvios == 1
-    antes = (await reg.svc.canal_eventos.resumen(sesion="mock-a", sistema=None))["firmas_invalidas"]
-    r = await reg.api.post("/canal/mock-a/webhook", content=cuerpo, headers={"X-OpenWA-Signature": "sha256=00"})
+    antes = (await reg.svc.canal_eventos.resumen(sesion=SESION, sistema=None))["firmas_invalidas"]
+    r = await reg.api.post(ruta, content=cuerpo, headers={"X-OpenWA-Signature": "sha256=00"})
     assert r.status_code == 403
-    assert (await reg.svc.canal_eventos.resumen(sesion="mock-a", sistema=None))["firmas_invalidas"] == antes + 1
+    assert (await reg.svc.canal_eventos.resumen(sesion=SESION, sistema=None))["firmas_invalidas"] == antes + 1
 
 
 # --- avisos ---
@@ -234,7 +242,7 @@ async def test_aviso_enviado_queda_en_el_registro(reg):
     assert await procesar_uno(reg.svc, lambda svc, sid: reg.salida) is True
     a = await reg.svc.avisos.obtener("mock-b", c["id_evento"])
     (s,) = [f for f in await _filas(reg, wa) if f.aviso_id == a.id]
-    assert (s.tipo, s.resultado, s.sistema_id, s.sesion_id, s.respuesta_a) == ("aviso", "enviado", "mock-b", "mock-a", None)
+    assert (s.tipo, s.resultado, s.sistema_id, s.sesion_id, s.respuesta_a) == ("aviso", "enviado", "mock-b", SESION, None)
 
 
 async def test_aviso_en_espera_guarda_el_motivo(reg):
@@ -300,21 +308,22 @@ async def test_panel_sesion_entera_o_un_sistema_y_numero(reg):
                 "desde": None, "hasta": None, "antes_id": None, "limite": 50}
         return (await admin.registro_canal(**{**base, **k}, svc=reg.svc))["eventos"]
 
-    entera = await ver(sesion="mock-a")
+    entera = await ver(sesion=SESION)
     assert {e["sistema"] for e in entera} >= {None, "mock-b"}
     solo_b = await ver(sistema="mock-b")
     assert solo_b and all(e["sistema"] == "mock-b" for e in solo_b)  # lo de la sesión solo en la vista entera
     assert all(e["numero"] == "•••" + wa[-4:] for e in entera)
-    assert len(await ver(sesion="mock-a", numero=wa)) == len(entera)  # número completo: por HMAC
-    assert await ver(sesion="mock-a", numero="0" * 12) == []
-    assert {e["direccion"] for e in await ver(sesion="mock-a", direccion="salida")} == {"salida"}
-    paginado = await ver(sesion="mock-a", limite=1)
+    assert len(await ver(sesion=SESION, numero=wa)) == len(entera)  # número completo: por HMAC
+    assert await ver(sesion=SESION, numero="0" * 12) == []
+    assert {e["direccion"] for e in await ver(sesion=SESION, direccion="salida")} == {"salida"}
+    paginado = await ver(sesion=SESION, limite=1)
     assert len(paginado) == 1
 
     sesiones = (await admin.sesiones_canal(svc=reg.svc))["sesiones"]
-    (ses,) = [s for s in sesiones if s["id"] == "mock-a"]
-    assert ses["compartida"] and [m["rol"] for m in ses["miembros"]] == ["dueño", "invitado"]
-    r = await admin.resumen_canal(sesion="mock-a", sistema=None, svc=reg.svc)
+    (ses,) = [s for s in sesiones if s["id"] == SESION]
+    assert ses["compartida"] and ses["nombre"] == "Sesión s1" and "rol" not in ses["miembros"][0]
+    assert [(m["id"], m["habilitado"]) for m in ses["miembros"]] == [("mock-a", True), ("mock-b", True)]
+    r = await admin.resumen_canal(sesion=SESION, sistema=None, svc=reg.svc)
     assert r["entradas_descartadas"] >= 1 and r["ultima_entrada"] is not None
 
 
@@ -329,5 +338,5 @@ async def test_purga_a_14_dias(reg):
     async with reg.sesiones.begin() as s:
         await s.execute(update(CanalEvento).where(CanalEvento.mensaje_id == mid)
                         .values(creado_en=datetime.now(UTC) - timedelta(days=15)))
-    await reg.svc.canal_eventos.purgar("mock-a", 30)
+    await reg.svc.canal_eventos.purgar_sesion(SESION, 30)
     assert await _filas(reg, wa) == []

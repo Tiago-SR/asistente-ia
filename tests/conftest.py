@@ -11,7 +11,7 @@ import pytest
 import yaml
 from sqlalchemy.engine import make_url
 
-from asistente.sistemas.registro import RegistroSistemas, entradas_desde_yaml
+from asistente.sistemas.registro import EntradaSesion, RegistroSistemas, entradas_desde_yaml
 
 RAIZ = Path(__file__).resolve().parent.parent
 MOCK = RAIZ / "ejemplos" / "sistema-mock" / "app.py"
@@ -90,6 +90,19 @@ def entorno(*ids: str) -> dict:
         env[f"{i}_SECRETO"] = f"secreto-{i}-" + "x" * 32
         env[f"{i}_MANIFEST"] = f"manifiesto-{i}"
     return env
+
+
+def sesion_en_memoria(id_: str = "s1", *, nombre: str | None = None, habilitada: bool = True,
+                      base_url: str = "http://openwa:2785", session_id: str = "s1", tope: int | None = None,
+                      api_key: str | None = "key", webhook_secret: str | None = "webhook-secret",
+                      error: str | None = None, ruta_heredada: str | None = None, config: dict | None = None
+                      ) -> EntradaSesion:
+    """Una sesión de mensajería OpenWA para `RegistroSistemas.aplicar(entradas, [sesiones])` (tests en memoria)."""
+    cfg = config if config is not None else {
+        "proveedor": "openwa", "base_url": base_url, "session_id": session_id,
+        **({"tope_avisos_sesion": tope} if tope is not None else {})}
+    secretos = {k: v for k, v in (("owa_api_key", api_key), ("owa_webhook_secret", webhook_secret)) if v}
+    return EntradaSesion(id_, nombre or f"Sesión {id_}", habilitada, cfg, secretos, error, ruta_heredada)
 
 
 def escribir_registro(ruta: Path, entradas: list[dict]) -> Path:

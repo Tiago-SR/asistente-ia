@@ -37,8 +37,10 @@ from pydantic import (
 from asistente.core import zona
 from asistente.core.canales.config import (
     SECRETOS_CANAL,
+    SECRETOS_SESION,
     CanalOpenWAConfig,
     ConfigCanal,
+    SesionOpenWAConfig,
     secretos_de,
 )
 
@@ -264,7 +266,8 @@ class Sistema(_Modelo):
         return self
 
 
-# Secretos canónicos de un sistema. Se escriben, nunca se devuelven en claro.
+# Secretos canónicos de un sistema. Se escriben, nunca se devuelven en claro. Los de una sesión de mensajería
+# (`SECRETOS_SESION`, `owa_*`) no son de ningún sistema: `guardar_secreto` de un sistema los rechaza.
 # `token_avisos` es la credencial que el anfitrión usa PARA llamarnos (entra, no sale): `token_avisos_anterior` es el
 # anterior durante una rotación. A diferencia de los otros bearer, no se borra al cambiar `base_url`.
 SECRETOS_BASE = ("auth_hs256", "token_manifiesto", "llm_api_key", "token_canal", "token_avisos",
@@ -286,6 +289,56 @@ class EntradaRegistro:
     config: Mapping | None = None
     secretos: Mapping[str, str] = field(default_factory=dict, repr=False)
     error: str | None = None
+
+
+@dataclass(frozen=True)
+class EntradaSesion:
+    """Una sesión de mensajería (`canal_sesion`) tal como la entrega la fuente, antes de validar su config. `error` = un
+    secreto que no descifra: la sesión queda en error (sus miembros sin canal), no rompe la carga."""
+
+    id: str
+    nombre: str
+    habilitada: bool = True
+    config: Mapping | None = None
+    secretos: Mapping[str, str] = field(default_factory=dict, repr=False)
+    error: str | None = None
+    ruta_heredada: str | None = None
+
+
+@dataclass(frozen=True)
+class SesionCargada:
+    """Una sesión en el registro. `config` es None si no validó (`error` dice por qué)."""
+
+    id: str
+    nombre: str
+    habilitada: bool
+    config: SesionOpenWAConfig | None
+    secretos: Mapping[str, SecretStr] = field(repr=False)
+    error: str | None
+    ruta_heredada: str | None
+
+    @property
+    def completa(self) -> bool:
+        """Tiene todos los secretos que necesita su proveedor."""
+        return all(self.secretos.get(c) for c in SECRETOS_SESION)
+
+    @property
+    def utilizable(self) -> bool:
+        """Puede enviar y recibir: habilitada, sin error y con secretos."""
+        return self.habilitada and self.error is None and self.config is not None and self.completa
+
+
+def cargar_sesion(e: EntradaSesion) -> SesionCargada:
+    """Valida la config de una sesión. Una config inválida la deja en error (no es una excepción al cargar)."""
+    config, error = None, e.error
+    if error is None:
+        try:
+            config = SesionOpenWAConfig.model_validate(e.config or {})
+        except (ValidationError, ValueError) as ex:
+            error = f"config inválida: {ex}"
+    return SesionCargada(e.id, e.nombre, e.habilitada, config,
+                         {c: SecretStr(v) for c, v in e.secretos.items() if v and c in SECRETOS_SESION},
+                         error, e.ruta_heredada)
 
 
 def validar_sistema(config: Mapping, secretos: Mapping[str, str]) -> Sistema:
@@ -363,19 +416,36 @@ def desde_yaml(entrada: Mapping, env: Mapping[str, str]) -> tuple[dict, dict[str
     return cfg, secretos
 
 
+def _canal_crudo(config: Mapping | None) -> tuple[str | None, str | None]:
+    """(sesión, prefijo) de la config sin validar de un sistema OpenWA: cuenta también los que están en `errores`."""
+    cm = (config or {}).get("canal_mensajeria")
+    if not isinstance(cm, Mapping) or cm.get("proveedor") != "openwa":
+        return None, None
+    sesion, prefijo = cm.get("sesion"), cm.get("prefijo")
+    return (sesion if isinstance(sesion, str) else None), (prefijo if isinstance(prefijo, str) else None)
+
+
 class RegistroSistemas:
-    """Sistemas habilitados y válidos, indexados por id (= claim `iss`), y sus secretos."""
+    """Sistemas habilitados y válidos, indexados por id (= claim `iss`), sus secretos, y las sesiones de mensajería."""
 
     def __init__(self) -> None:
         """Empieza vacío: lo llena `aplicar`, alimentado por la fuente BD (`registro_bd.FuenteBD`)."""
         self._sistemas: dict[str, Sistema] = {}
         self._secretos: dict[str, dict[str, SecretStr]] = {}
-        # Sesiones OpenWA propias de TODO sistema válido, habilitado o no: deshabilitar al dueño no corta a sus
-        # invitados (`whatsapp/openwa-sesion-compartida-plan.md`). Solo config del canal y secretos `owa_*`.
-        self._sesiones_owa: dict[str, tuple[CanalOpenWAConfig, dict[str, SecretStr]]] = {}
-        self._invitados: dict[str, tuple[str, ...]] = {}  # dueño → invitados habilitados y válidos
+        # Sesiones de mensajería (`whatsapp/openwa-sesion-entidad-plan.md`). El error de una sesión es suyo: no
+        # deshabilita a ningún sistema.
+        self._sesiones: dict[str, SesionCargada] = {}
+        self._rutas: dict[str, str] = {}  # ruta heredada → sesión
+        # TODOS los sistemas de cada sesión (deshabilitados y en `errores` incluidos): sus envíos cuentan para el
+        # espaciado y los topes de avisos, y su historial sigue en Mensajería.
+        self._miembros_todos: dict[str, tuple[str, ...]] = {}
+        self._sesion_de: dict[str, str] = {}  # sistema → sesión (la columna), para todos los sistemas OpenWA
+        self._prefijos: dict[str, str] = {}  # prefijo → sistema, entre todos los sistemas OpenWA
+        self._fichas: dict[str, dict] = {}  # sistema OpenWA → {id, nombre, prefijo, habilitado}, para el panel
         self._suscriptores: list[Callable[[set[str]], None]] = []
         self.errores: dict[str, str] = {}
+        # Sistemas cargados SIN canal por una membresía inválida (decisión 5): siguen habilitados (web incluida).
+        self.advertencias: dict[str, str] = {}
         self.fuente_bd = None  # `registro_bd.FuenteBD` que alimenta el registro
 
     async def recargar_async(self) -> None:
@@ -399,45 +469,56 @@ class RegistroSistemas:
         valor = self._secretos.get(sistema_id, {}).get(campo)
         return valor.get_secret_value() if valor is not None else None
 
-    # --- sesiones OpenWA compartidas ---
+    # --- sesiones de mensajería ---
 
-    def clave_sesion(self, sistema_id: str) -> str:
-        """De qué sesión es el canal del sistema: el id del dueño si es invitado, si no el propio id. Es la clave de
-        la deduplicación, los cupos de entrada y el candado por número."""
-        s = self._sistemas.get(sistema_id)
-        cm = s.canal_mensajeria if s else None
-        return cm.sesion_de if isinstance(cm, CanalOpenWAConfig) and cm.sesion_de else sistema_id
+    def clave_sesion(self, sistema_id: str) -> str | None:
+        """La sesión del sistema (la columna, también con advertencia o deshabilitado); None sin OpenWA. Es la clave de
+        la deduplicación, los cupos de entrada y el candado por número. Para Meta: `clave_sesion(x) or x`."""
+        return self._sesion_de.get(sistema_id)
 
-    def sesion_owa(self, dueno: str) -> CanalOpenWAConfig | None:
-        """Config de la sesión OpenWA propia de `dueno`, aunque esté deshabilitado."""
-        ses = self._sesiones_owa.get(dueno)
-        return ses[0] if ses else None
+    def sesion(self, sesion_id: str) -> SesionCargada | None:
+        return self._sesiones.get(sesion_id)
 
-    def secreto_sesion(self, dueno: str, campo: str) -> str | None:
-        ses = self._sesiones_owa.get(dueno)
-        valor = ses[1].get(campo) if ses else None
+    def sesiones(self) -> list[SesionCargada]:
+        return [self._sesiones[i] for i in sorted(self._sesiones)]
+
+    def sesion_por_ruta(self, ruta: str) -> str | None:
+        """La sesión que conserva `/canal/<ruta>/webhook` (ruta heredada), o None."""
+        return self._rutas.get(ruta)
+
+    def secreto_sesion(self, sesion_id: str, campo: str) -> str | None:
+        ses = self._sesiones.get(sesion_id)
+        valor = ses.secretos.get(campo) if ses else None
         return valor.get_secret_value() if valor is not None else None
 
-    def sesiones_openwa(self) -> list[dict]:
-        """Sesiones OpenWA propias (de sistemas válidos, habilitados o no) a las que otro sistema puede unirse."""
-        return [{"id": i, "prefijo": cfg.prefijo, "habilitado": i in self._sistemas}
-                for i, (cfg, _) in sorted(self._sesiones_owa.items())]
+    def miembros(self, sesion_id: str) -> list[Sistema]:
+        """Los sistemas que reciben por la sesión: habilitados y sin advertencia, ordenados por id."""
+        return [s for i in self._miembros_todos.get(sesion_id, ())
+                if (s := self._sistemas.get(i)) is not None and i not in self.advertencias]
 
-    def invitados(self, dueno: str) -> tuple[str, ...]:
-        return self._invitados.get(dueno, ())
+    def miembros_todos(self, sesion_id: str) -> tuple[str, ...]:
+        """Todos los sistemas con esa sesión (habilitados o no, válidos o no), ordenados por id."""
+        return self._miembros_todos.get(sesion_id, ())
 
-    def miembros(self, dueno: str) -> list[Sistema]:
-        """Sistemas habilitados que usan la sesión de `dueno`: el dueño (si está habilitado) y sus invitados."""
-        ids = (dueno, *self.invitados(dueno))
-        return [s for i in ids if (s := self._sistemas.get(i)) is not None]
+    def ficha(self, sistema_id: str) -> dict:
+        """`{id, nombre, prefijo, habilitado}` de un sistema con sesión, también deshabilitado o en `errores`."""
+        return dict(self._fichas.get(sistema_id) or {"id": sistema_id, "nombre": sistema_id, "prefijo": None,
+                                                     "habilitado": False})
 
-    def aplicar(self, entradas: Iterable[EntradaRegistro]) -> set[str]:
-        """Valida las entradas y reemplaza el registro de golpe. Devuelve los ids que cambiaron."""
+    def sistema_por_prefijo(self, prefijo: str) -> str | None:
+        """El sistema (de cualquier sesión, habilitado o no) que usa ese prefijo."""
+        return self._prefijos.get(prefijo)
+
+    def aplicar(self, entradas: Iterable[EntradaRegistro], sesiones: Iterable[EntradaSesion] = ()) -> set[str]:
+        """Valida las entradas (y las sesiones) y reemplaza el registro de golpe. Devuelve los ids de sistemas que
+        cambiaron."""
         sistemas: dict[str, Sistema] = {}
         secretos: dict[str, dict[str, SecretStr]] = {}
-        sesiones_owa: dict[str, tuple[CanalOpenWAConfig, dict[str, SecretStr]]] = {}
         errores: dict[str, str] = {}
+        crudos: dict[str, Mapping | None] = {}  # config sin validar, para la membresía de los que están en errores
+        validos: dict[str, Sistema] = {}  # válidos, habilitados o no
         for e in entradas:
+            crudos.setdefault(e.clave, e.config)
             if e.error is not None:
                 errores[e.clave] = e.error
                 log.error("sistema %s deshabilitado: %s", e.clave, e.error)
@@ -448,23 +529,59 @@ class RegistroSistemas:
                 errores[e.clave] = str(ex)
                 log.error("sistema %s deshabilitado por configuración inválida: %s", e.clave, ex)
                 continue
-            if sistema.id in sistemas or sistema.id in errores:
+            if sistema.id in validos or sistema.id in errores:
                 errores[e.clave] = "id duplicado"
                 sistemas.pop(sistema.id, None)
                 secretos.pop(sistema.id, None)
-                sesiones_owa.pop(sistema.id, None)
+                validos.pop(sistema.id, None)
                 log.error("id de sistema duplicado: %s; se deshabilitan ambos", sistema.id)
                 continue
-            cm = sistema.canal_mensajeria
-            if isinstance(cm, CanalOpenWAConfig) and cm.propia:
-                sesiones_owa[sistema.id] = (cm, {c: SecretStr(v) for c in SECRETOS_CANAL["openwa"]
-                                                 if (v := e.secretos.get(c))})
+            validos[sistema.id] = sistema
             if sistema.habilitado:
                 sistemas[sistema.id] = sistema
                 secretos[sistema.id] = {k: SecretStr(v) for k, v in e.secretos.items() if v}
-        invitados = _validar_invitados(sistemas, sesiones_owa, errores)
         for i in errores:
             secretos.pop(i, None)
+
+        cargadas = {x.id: cargar_sesion(x) for x in sesiones}
+        for x in cargadas.values():
+            if x.error:
+                log.error("sesión %s en error (sus sistemas quedan sin canal): %s", x.id, x.error)
+        sesion_de: dict[str, str] = {}
+        fichas: dict[str, dict] = {}
+        for sid, cfg in crudos.items():
+            ses, prefijo = _canal_crudo(cfg)
+            if ses:
+                sesion_de[sid] = ses
+                nombre = (cfg or {}).get("nombre")
+                retencion = (cfg or {}).get("retencion_dias", 30)
+                fichas[sid] = {"id": sid, "nombre": nombre if isinstance(nombre, str) and nombre else sid,
+                               "prefijo": prefijo, "habilitado": sid in sistemas,
+                               "retencion_dias": retencion if isinstance(retencion, int) and retencion > 0 else 30}
+        miembros_todos: dict[str, list[str]] = {}
+        for sid, ses in sesion_de.items():
+            miembros_todos.setdefault(ses, []).append(sid)
+        # Los prefijos se cuentan sobre TODOS los sistemas OpenWA (también los que están en `errores`): un `VINCULAR`
+        # con el prefijo de un sistema roto nunca debe caer en «al único miembro» de su sesión.
+        prefijos: dict[str, str] = {}
+        cuenta: Counter[str] = Counter()
+        for sid in sorted(crudos):
+            _, p = _canal_crudo(crudos[sid])
+            if p:
+                prefijos.setdefault(p, sid)
+                cuenta[p] += 1
+        advertencias: dict[str, str] = {}
+        for v in validos.values():
+            cm = v.canal_mensajeria
+            if not isinstance(cm, CanalOpenWAConfig):
+                continue
+            if cm.sesion not in cargadas:
+                advertencias[v.id] = f"la sesión {cm.sesion!r} no existe: el sistema queda sin canal"
+            elif cuenta[cm.prefijo] > 1:
+                advertencias[v.id] = f"prefijo {cm.prefijo!r} repetido: el sistema queda sin canal"
+        for sid, motivo in advertencias.items():
+            log.error("sistema %s sin canal: %s", sid, motivo)
+        advertencias = {i: m for i, m in advertencias.items() if i in sistemas}
 
         def plano(d: dict[str, dict[str, SecretStr]]) -> dict[str, dict[str, str]]:
             return {i: {k: v.get_secret_value() for k, v in m.items()} for i, m in d.items()}
@@ -475,47 +592,15 @@ class RegistroSistemas:
             if antes[0].get(i) != despues[0].get(i) or antes[1].get(i) != despues[1].get(i)
         }
         self._sistemas, self._secretos, self.errores = sistemas, secretos, errores
-        self._sesiones_owa, self._invitados = sesiones_owa, invitados
+        self._sesiones = cargadas
+        self._rutas = {x.ruta_heredada: x.id for x in cargadas.values() if x.ruta_heredada}
+        self._miembros_todos = {k: tuple(sorted(v)) for k, v in miembros_todos.items()}
+        self._sesion_de, self._prefijos, self.advertencias = sesion_de, prefijos, advertencias
+        self._fichas = fichas
         if cambiados:
             for cb in self._suscriptores:
                 cb(cambiados)
         return cambiados
-
-
-def _validar_invitados(sistemas: dict[str, Sistema], sesiones_owa: Mapping[str, tuple[CanalOpenWAConfig, dict]],
-                       errores: dict[str, str]) -> dict[str, tuple[str, ...]]:
-    """Segunda pasada: los invitados de una sesión OpenWA. Un invitado inválido se descarta (sale de `sistemas` y
-    queda en `errores`); el dueño nunca, para que un error en la config de un invitado no corte a los demás."""
-    por_dueno: dict[str, list[Sistema]] = {}
-    for s in sistemas.values():
-        cm = s.canal_mensajeria
-        if isinstance(cm, CanalOpenWAConfig) and cm.sesion_de:
-            por_dueno.setdefault(cm.sesion_de, []).append(s)
-    resultado: dict[str, tuple[str, ...]] = {}
-    for dueno, lista in por_dueno.items():
-        ses = sesiones_owa.get(dueno)
-        prefijo_dueno = ses[0].prefijo if ses else None
-        cuenta = Counter(s.canal_mensajeria.prefijo for s in lista)  # type: ignore[union-attr]
-        validos = []
-        for s in lista:
-            prefijo = s.canal_mensajeria.prefijo  # type: ignore[union-attr]
-            if ses is None:
-                motivo = f"sesion_de: {dueno!r} no existe o no tiene una sesión OpenWA propia"
-            elif prefijo_dueno is None:
-                motivo = f"sesion_de: el dueño {dueno!r} no tiene prefijo de vinculación"
-            elif prefijo is None:
-                motivo = "falta canal_mensajeria.prefijo (obligatorio en una sesión compartida)"
-            elif prefijo == prefijo_dueno or cuenta[prefijo] > 1:
-                motivo = f"prefijo {prefijo!r} repetido en la sesión de {dueno!r}"
-            else:
-                validos.append(s.id)
-                continue
-            errores[s.id] = motivo
-            sistemas.pop(s.id, None)
-            log.error("sistema %s deshabilitado: %s", s.id, motivo)
-        if validos:
-            resultado[dueno] = tuple(sorted(validos))
-    return resultado
 
 
 def entradas_desde_yaml(ruta: str | Path, env: Mapping[str, str] | None = None) -> list[EntradaRegistro]:

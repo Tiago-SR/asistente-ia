@@ -2,6 +2,7 @@
 """Avisos salientes del sistema anfitrión: endpoint idempotente, cola durable y worker (`contrato/AVISOS.md`)."""
 
 import asyncio
+import hashlib
 import json
 import logging
 import uuid
@@ -15,23 +16,29 @@ from asistente.api import avisos_flujo
 from asistente.api.avisos_flujo import procesar_uno
 from asistente.api.canal_flujo import conv_id_de
 from asistente.core.canales.base import ErrorCanal
-from asistente.core.canales.config import CanalOpenWAConfig
+from asistente.core.canales.config import SesionOpenWAConfig
 from asistente.core.canales.openwa import CanalOpenWA
 from asistente.retencion import purgar_todos
 from asistente.sistemas.registro import EntradaRegistro, Sistema, validar_sistema
 from asistente.store.avisos import AvisosSql
 from asistente.store.canal import MensajesCanal, VinculosCanal
 from asistente.store.models import AdminAuditoria, Aviso, CanalMensaje, CanalVinculo
+from conftest import sesion_en_memoria
 from test_api import construir_app, llm, sesiones  # noqa: F401  (fixtures por importación)
 
 TA, TB, TC = "token-avisos-actual", "token-avisos-anterior", "token-de-canal"
-CANAL = {"proveedor": "openwa", "base_url": "http://openwa:2785", "session_id": "s1"}
+SESIONES = [sesion_en_memoria("s1")]
+
+
+def _prefijo(sid: str) -> str:
+    """Único por sistema (el prefijo no se repite entre sistemas)."""
+    return "".join(chr(65 + b % 26) for b in hashlib.sha256(sid.encode()).digest()[:6])
 HDR = {"Authorization": f"Bearer {TA}"}
 
 
 def _config(sid: str, **avisos) -> dict:
     return {"id": sid, "nombre": sid, "base_url": f"http://{sid}", "auth": {"algoritmo": "HS256"}, "conector": {},
-            "canal_mensajeria": CANAL, "avisos": {"habilitado": True, "pausa_min_s": 0, "pausa_max_s": 0, **avisos}}
+            "canal_mensajeria": {"proveedor": "openwa", "sesion": "s1", "prefijo": _prefijo(sid)}, "avisos": {"habilitado": True, "pausa_min_s": 0, "pausa_max_s": 0, **avisos}}
 
 
 def _secretos(avisos=True) -> dict:
@@ -92,7 +99,7 @@ async def mundo(construir_app, sesiones):
         m.api = api
 
         def registrar(sid_=sid, **avisos):
-            svc.registro.aplicar([EntradaRegistro(sid_, _config(sid_, **avisos), _secretos())])
+            svc.registro.aplicar([EntradaRegistro(sid_, _config(sid_, **avisos), _secretos())], SESIONES)
 
         m.registrar = registrar
         registrar()
@@ -434,7 +441,7 @@ async def test_openwa_distingue_no_enviado_de_incierto(falla, seguro):
             raise falla
         return httpx.Response(falla, json={})
 
-    c = CanalOpenWA(CanalOpenWAConfig(proveedor="openwa", base_url="http://owa", session_id="s1"), "k", "s",
+    c = CanalOpenWA(SesionOpenWAConfig(proveedor="openwa", base_url="http://owa", session_id="s1"), "k", "s",
                     httpx.AsyncClient(transport=httpx.MockTransport(handler)))
     with pytest.raises(ErrorCanal) as e:
         await c.enviar_texto("59899111222", "hola")
@@ -442,7 +449,7 @@ async def test_openwa_distingue_no_enviado_de_incierto(falla, seguro):
 
 
 async def test_openwa_respuesta_2xx_sin_id_es_incierta():
-    c = CanalOpenWA(CanalOpenWAConfig(proveedor="openwa", base_url="http://owa", session_id="s1"), "k", "s",
+    c = CanalOpenWA(SesionOpenWAConfig(proveedor="openwa", base_url="http://owa", session_id="s1"), "k", "s",
                     httpx.AsyncClient(transport=httpx.MockTransport(lambda r: httpx.Response(200, json={}))))
     with pytest.raises(ErrorCanal) as e:
         await c.enviar_texto("59899111222", "hola")

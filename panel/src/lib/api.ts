@@ -51,9 +51,41 @@ export type Vista = {
   activo: boolean
   error: string | null
   aviso?: string
-  // Sesión OpenWA compartida: sesiones propias a las que este sistema puede unirse y quiénes usan la suya.
-  sesiones_openwa?: { id: string; prefijo: string | null; habilitado: boolean }[]
-  invitados?: string[]
+  // Canal OpenWA: sesiones de mensajería a las que puede unirse, vínculos que se desactivarían al cambiar de número y
+  // la advertencia si quedó sin canal por una membresía inválida.
+  sesiones?: { id: string; nombre: string }[]
+  vinculos_activos?: number
+  advertencia?: string | null
+}
+export type MiembroSesion = { id: string; nombre: string; prefijo: string | null; habilitado: boolean }
+export type EstadoSesion = 'ok' | 'incompleta' | 'error'
+export type SesionResumen = {
+  id: string
+  nombre: string
+  habilitada: boolean
+  estado: EstadoSesion
+  error: string | null
+  miembros: MiembroSesion[]
+  webhook: string
+  ruta_heredada: string | null
+}
+export type SesionVista = {
+  id: string
+  version: number
+  nombre: string
+  habilitada: boolean
+  proveedor: string
+  config: { proveedor: 'openwa'; base_url: string; session_id: string; tope_avisos_sesion?: number | null }
+  ruta_heredada: string | null
+  webhook: string
+  webhook_heredado: string | null
+  secretos: Record<string, Secreto>
+  miembros: MiembroSesion[]
+  estado: EstadoSesion
+  error: string | null
+  actualizado_en: string | null
+  actualizado_por: string | null
+  aviso?: string
 }
 export type Resumen = {
   id: string
@@ -63,6 +95,8 @@ export type Resumen = {
   version: number
   base_url: string
   ultimo_error: string | null
+  advertencia?: string | null
+  canal?: { proveedor: string; sesion?: string; prefijo?: string } | null
 }
 export type EstadoManifiesto = { ok: boolean; error: string | null; tools_lectura: number }
 export type ToolVista = {
@@ -97,11 +131,11 @@ const MENSAJES: Record<string, string> = {
   sistema_inexistente: 'El sistema no existe.',
   config_invalida: 'La configuración no es válida.',
   base_url_requiere_token:
-    'Cambiar base_url exige cargar un token del manifiesto nuevo (o deshabilitar el sistema).',
+    'Cambiar base_url exige cargar el token nuevo (del manifiesto, o la API key de OpenWA en una sesión) o deshabilitar.',
   faltan_secretos: 'Faltan secretos para habilitar el sistema.',
   secreto_requerido: 'Un sistema habilitado necesita ese secreto; deshabilítelo primero.',
   secreto_invalido: 'Secreto inválido: sin espacios en los extremos ni vacío.',
-  secreto_corto: 'El secreto HS256 debe tener al menos 32 bytes.',
+  secreto_corto: 'El secreto es demasiado corto.',
   secreto_no_aplica: 'Ese secreto no aplica a la configuración actual (algoritmo de autenticación o canal de mensajería).',
   canal_sin_configurar: 'El sistema no tiene canal de mensajería o le faltan secretos.',
   sin_claves_maestras: 'El servidor no tiene ASISTENTE_CLAVES_MAESTRAS: no puede cifrar secretos.',
@@ -119,12 +153,16 @@ const MENSAJES: Record<string, string> = {
   rango_excedido: 'El rango pedido es demasiado largo para esta consulta.',
   rango_invalido: 'La fecha inicial es posterior a la final.',
   consulta_lenta: 'La consulta tardó demasiado. Pruebe con un rango menor o un solo sistema.',
-  sesion_inexistente: 'Ese sistema no tiene una sesión de OpenWA propia a la que unirse.',
-  dueno_sin_prefijo: 'El dueño de la sesión no tiene prefijo de vinculación: cárguelo primero en él.',
-  prefijo_obligatorio: 'En una sesión compartida el prefijo de vinculación es obligatorio.',
-  prefijo_repetido: 'Ese prefijo ya lo usa otro sistema de la misma sesión.',
-  sesion_con_invitados:
-    'Otros sistemas usan la sesión de OpenWA de este: no se puede quitar el canal, cambiar a otra sesión ni dejarlo sin prefijo.',
+  sesion_inexistente: 'La sesión de mensajería no existe.',
+  sesion_existente: 'Ya existe una sesión con ese id.',
+  id_en_uso: 'Ese id ya lo usa un sistema o una sesión (o una ruta heredada de webhook): sistemas y sesiones no pueden coincidir.',
+  id_invalido: 'Id inválido: minúsculas, números, «-» y «_», empezando por letra o número (hasta 64).',
+  nombre_invalido: 'Nombre inválido: entre 1 y 200 caracteres, sin espacios en los extremos.',
+  campo_reservado: 'Ese campo no se puede cambiar desde aquí.',
+  prefijo_repetido: 'Ese prefijo ya lo usa otro sistema (el prefijo es único entre todos los sistemas).',
+  sesion_con_miembros:
+    'La sesión tiene sistemas unidos: este cambio los afecta a todos y hay que confirmarlo (o quitar antes los sistemas).',
+  cambio_de_sesion: 'Cambiar de número desactiva los vínculos del sistema: hay que confirmarlo.',
 }
 
 export function mensaje(e: unknown): string {
@@ -137,9 +175,13 @@ export function mensaje(e: unknown): string {
       ? ' ' + e.data.mensaje
       : Array.isArray(e.data.faltan)
         ? ' (' + e.data.faltan.join(', ') + ')'
-        : Array.isArray(e.data.invitados)
-          ? ' (' + e.data.invitados.join(', ') + ')'
-          : ''
+        : Array.isArray(e.data.miembros) && e.data.miembros.length
+          ? ' (' + e.data.miembros.join(', ') + ')'
+          : typeof e.data.sistema === 'string'
+            ? ` (lo usa ${e.data.sistema})`
+            : typeof e.data.minimo === 'number'
+              ? ` (mínimo ${e.data.minimo})`
+              : ''
   return base + extra
 }
 

@@ -12,8 +12,17 @@ import { api, mensaje, type Yo } from '@/lib/api'
 // Registro de la mensajería por WhatsApp (sin contenido): qué entró, qué salió, qué se descartó y por qué.
 // El operador ve solo los indicadores; el registro fila por fila es de los administradores.
 
-type Miembro = { id: string; nombre: string; rol: string }
-type SesionCanal = { id: string; nombre: string; habilitado: boolean; compartida: boolean; miembros: Miembro[] }
+type Miembro = { id: string; nombre: string; habilitado: boolean }
+// Una sesión de mensajería (OpenWA) con todos sus sistemas, o un sistema Meta como su propia «sesión».
+type SesionCanal = {
+  id: string
+  nombre: string
+  habilitado: boolean
+  proveedor: 'openwa' | 'meta'
+  ruta_heredada: string | null // un marcador viejo `#/mensajeria/<ruta>` lleva a esta sesión
+  compartida: boolean
+  miembros: Miembro[]
+}
 type Resumen = {
   salidas_fallidas: number
   salidas_inciertas: number
@@ -132,6 +141,7 @@ const ESPERAS: Record<string, string> = {
   tope_sesion: 'tope diario de la sesión',
   conversando: 'conversando con otro sistema',
   reintento: 'reintento tras un error del canal',
+  sesion_deshabilitada: 'la sesión de WhatsApp está deshabilitada o sin conexión (vence con la caducidad del aviso)',
 }
 const ERRORES_AVISO: Record<string, string> = {
   vencido: 'Venció sin poder salir',
@@ -264,7 +274,8 @@ export function Mensajeria({ yo, ruta, ir }: { yo: Yo; ruta: string[]; ir: (r: s
       const s = sesiones?.find((x) => x.miembros.some((m) => m.id === ruta[1]))
       return [s?.id ?? '', ruta[1]]
     }
-    return [ruta[0] ?? sesiones?.[0]?.id ?? '', ruta[1] ?? '']
+    const heredada = sesiones?.find((x) => ruta[0] && x.ruta_heredada === ruta[0] && x.id !== ruta[0])
+    return [heredada?.id ?? ruta[0] ?? sesiones?.[0]?.id ?? '', ruta[1] ?? '']
   }, [ruta, sesiones])
   const sesion = sesiones?.find((s) => s.id === sesionId)
 
@@ -363,8 +374,8 @@ export function Mensajeria({ yo, ruta, ir }: { yo: Yo; ruta: string[]; ir: (r: s
             <Select id="c-sesion" className="w-auto min-w-48" value={sesionId} onChange={(e) => ir(`/mensajeria/${e.target.value}`)}>
               {sesiones.map((s) => (
                 <option key={s.id} value={s.id}>
-                  {s.nombre} ({s.id}){s.compartida ? ` · compartida por ${s.miembros.length}` : ''}
-                  {s.habilitado ? '' : ' · dueño deshabilitado'}
+                  {s.nombre}{s.proveedor === 'meta' ? ' · Meta' : ''}{s.compartida ? ` · ${s.miembros.length} sistemas` : ''}
+                  {s.habilitado ? '' : ' · deshabilitada'}
                 </option>
               ))}
             </Select>
@@ -381,7 +392,7 @@ export function Mensajeria({ yo, ruta, ir }: { yo: Yo; ruta: string[]; ir: (r: s
                 <option value="">La sesión entera</option>
                 {sesion.miembros.map((m) => (
                   <option key={m.id} value={m.id}>
-                    Solo {m.nombre} ({m.rol})
+                    Solo {m.nombre}{m.habilitado ? '' : ' (deshabilitado)'}
                   </option>
                 ))}
               </Select>

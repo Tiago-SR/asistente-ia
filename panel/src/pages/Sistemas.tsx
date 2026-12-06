@@ -88,6 +88,9 @@ export function Sistemas({ yo, ir }: { yo: Yo; ir: (ruta: string) => void }) {
                     ) : (
                       <Badge variant="destructive">con error</Badge>
                     )}
+                    {s.advertencia && (
+                      <Badge variant="destructive" className="ml-1" title={s.advertencia}>sin canal</Badge>
+                    )}
                   </TableCell>
                   <TableCell>
                     {!s.activo ? (

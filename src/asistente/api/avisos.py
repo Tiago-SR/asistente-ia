@@ -119,7 +119,7 @@ async def recibir(sistema_id: str, request: Request, svc: Servicios = Depends(se
         # Un aviso que no entra a la cola tampoco queda en `avisos`: el registro del canal lo muestra rechazado.
         if ex.status in (409, 413, 422, 429):
             wa_id, id_evento, tipo = getattr(request.state, "aviso", (None, None, None))
-            await registrar_salida(svc, sesion=svc.registro.clave_sesion(sistema_id), sistema_id=sistema_id,
+            await registrar_salida(svc, sesion=svc.registro.clave_sesion(sistema_id) or sistema_id, sistema_id=sistema_id,
                                    contacto=wa_id, tipo="aviso", resultado="rechazado", motivo=ex.codigo,
                                    codigo=str(ex.status), detalle={"id_evento": id_evento, "tipo_aviso": tipo}
                                    if id_evento else None)

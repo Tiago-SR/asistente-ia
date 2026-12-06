@@ -181,9 +181,10 @@ los envíos por el canal dan error controlado). Está solo en la red `publica`, 
 (en prod, por túnel ssh; nunca detrás del proxy público). En prod `OPENWA_API_KEY` (>=32 caracteres) es obligatoria; en dev
 la clave se genera sola (`docker compose -f docker-compose.dev.yml exec openwa cat /app/data/.api-key`). Alta: abrir el
 dashboard, crear y arrancar la sesión (QR desde WhatsApp → Dispositivos vinculados), registrar el webhook
-`POST /api/sessions/{id}/webhooks` a `http://asistente:8000/canal/<sistema>/webhook` con `events:["message.received"]` y un
-`secret` de al menos 16 caracteres, y cargar en el panel `base_url=http://openwa:2785`, el `session_id` (UUID) y los
-secretos `owa_api_key` y `owa_webhook_secret`. `RESOLVE_LID_TO_PHONE`, `SSRF_ALLOWED_HOSTS=asistente` y el host `openwa` en
+`POST /api/sessions/{id}/webhooks` a `http://asistente:8000/canal/sesion/<id de la sesión>/webhook` con `events:["message.received"]` y un
+`secret` de al menos 16 caracteres, y cargar en el panel (**Sesiones** → nueva sesión, y luego **Canal de mensajería** del
+sistema para unirlo con su prefijo) `base_url=http://openwa:2785`, el `session_id` (UUID) y los secretos `owa_api_key` y
+`owa_webhook_secret`, que son de la sesión. `RESOLVE_LID_TO_PHONE`, `SSRF_ALLOWED_HOSTS=asistente` y el host `openwa` en
 `ASISTENTE_HOSTS_INTERNOS_PERMITIDOS` ya van en el compose (si ese último se fija en `.env`, incluir `openwa`). La sesión de
 WhatsApp vive en el volumen `openwa-data` (es una credencial: no respaldar sin cifrar; si se pierde, escanear el QR otra vez).
 Los medios llegan en base64 por el webhook solo hasta 1 MiB; por encima, el canal los baja por REST
@@ -191,14 +192,44 @@ Los medios llegan en base64 por el webhook solo hasta 1 MiB; por encima, el cana
 
 ### Sesión de OpenWA compartida (un número para varios sistemas)
 
-Un sistema puede usar la sesión de OpenWA de otro (su dueño) con `canal_mensajeria: {proveedor: openwa, sesion_de: <dueño>,
-prefijo: SGAPAT}`: sin `base_url`, `session_id` ni secretos `owa_*`, solo su `token_canal`. El dueño necesita `prefijo`
-(p. ej. `FST`) y su webhook `/canal/<dueño>/webhook` es la entrada de toda la sesión: `VINCULAR <PREFIJO>-…` va solo al
-sistema de ese prefijo, lo demás al sistema activo del número (último vinculado, `CAMBIAR <PREFIJO>` o aviso enviado), y
-con 2+ sistemas en el número cada mensaje lleva `*[Nombre]*`. Los avisos comparten espaciado y topes de la sesión
-(`tope_avisos_sesion` en el dueño) y esperan si el usuario conversa con otro sistema. Deshabilitar al dueño no corta a sus
-invitados. Diseño, decisiones y pruebas en [`whatsapp/openwa-sesion-compartida-plan.md`](whatsapp/openwa-sesion-compartida-plan.md);
-contrato en `contrato/CANAL_WHATSAPP.md` §10.3. Se configura desde el panel (Canal de mensajería → Sesión de WhatsApp).
+La conexión a OpenWA es una **entidad propia**, la *sesión de mensajería* (`canal_sesion`, panel → **Sesiones**), y no
+pertenece a ningún sistema. Guarda `base_url`, `session_id`, los secretos `owa_api_key` y `owa_webhook_secret` (cifrados,
+con el id de la sesión como contexto) y el `tope_avisos_sesion` opcional. Cada sistema OpenWA se **une** a una sesión con
+`canal_mensajeria: {proveedor: openwa, sesion: <id>, prefijo: SGAPAT}` (en la BD, `sistema.canal_sesion_id` y
+`canal_prefijo`); todos son iguales (no hay dueño ni invitados) y el prefijo (2 a 8 letras mayúsculas) es único entre todos
+los sistemas. El webhook de OpenWA es `/canal/sesion/<id>/webhook`; la ruta anterior `/canal/<sistema>/webhook` sigue
+valiendo mientras la sesión conserve su `ruta_heredada` (en dev, `fiscalst` en la sesión `principal`), así que migrar no
+obliga a tocar OpenWA. Un sistema Meta sigue usando `/canal/<sistema>/webhook`.
+
+Todo mensaje entra por un único camino con claves de la sesión: `VINCULAR <PREFIJO>-…` va solo al sistema de ese prefijo
+(con un solo miembro, un código sin prefijo o desconocido va a él; con varios, se ignora), lo demás al sistema activo del
+número (último vinculado, `CAMBIAR <PREFIJO>` o aviso enviado), y con 2+ sistemas cada mensaje lleva `*[Nombre]*`. Los
+avisos comparten espaciado y topes de la sesión y esperan si el usuario conversa con otro sistema.
+
+Qué pasa al deshabilitar la sesión (o dejarla con error o sin secretos), probado en dev: el webhook responde `403`; OpenWA
+hace 3 intentos por mensaje (al instante, +5 s, +15 s), escribe «Failed to deliver» y **descarta** el evento, por lo que lo
+que escriban los usuarios en ese lapso **no se recupera** al rehabilitar; no desactiva el webhook (al rehabilitar, el
+siguiente mensaje entró con normalidad). Los avisos no se pierden: quedan `pendiente` con el motivo `sesion_deshabilitada`
+y se reintentan cada 15 min hasta que la sesión vuelve o vence su `caducidad_h`.
+
+Cambiar el número de un sistema (a otra sesión, a Meta o a ninguna) desactiva sus vínculos y exige confirmación
+(`409 cambio_de_sesion` con la cantidad de vínculos activos). Una sesión con miembros no se puede eliminar. Quitar la
+`ruta_heredada` de una sesión con miembros exige confirmar y **impide el downgrade** de la migración 0019. Rotar
+`owa_webhook_secret`: cambiarlo en el panel y en el webhook de OpenWA (`POST /api/sessions/{id}/webhooks`); entre ambos
+pasos los mensajes reciben 403 y se pierden, así que conviene hacerlo en un momento tranquilo. Los `owa_*` que queden
+sueltos en un sistema se ignoran al leer. Contrato en `contrato/CANAL_WHATSAPP.md` §10.3; diseño y decisiones en
+[`whatsapp/openwa-sesion-entidad-plan.md`](whatsapp/openwa-sesion-entidad-plan.md) (la versión anterior, con dueño e
+invitados, quedó superada).
+
+**Migración 0019** (sesión como entidad). Antes de migrar, comprobar sobre la BD de producción las condiciones que la
+migración también exige (si alguna da filas, aborta con los ids; las consultas están en la lista `COMPROBACIONES` de
+`src/asistente/store/migrations/versions/0019_sesion_entidad.py`, copiarlas de ahí):
+sistemas OpenWA sin prefijo o con prefijo repetido o inválido, `sesion_de` apuntando a un sistema inexistente o que no es
+dueño, ids de sesión que chocan con un id de sistema, y `session_id` de los invitados distinto del de su dueño. Informativa:
+`select sistema_id, campo from sistema_secreto where campo in ('owa_api_key','owa_webhook_secret')` muestra los `owa_*` que
+no son de un dueño (la migración los ignora, no los borra). Hacer `pg_dump` antes. La migración crea las sesiones
+(`fiscalst` → `principal`; los demás dueños, `<id>-wa`), re-cifra los secretos y traslada a la sesión las claves operativas
+(dedup, cupos, eventos y firmas). En dev la corrida real dejó `principal` con `fiscalst` y `patrinal-prueba`.
 
 ### Avisos salientes del sistema anfitrión (OpenWA)
 
@@ -245,8 +276,9 @@ mensajería» desde la página del sistema) cada mensaje del canal **sin conteni
 - **Indicadores** (24 h): envíos fallidos/inciertos, entradas con error, avisos pendientes y el más viejo, última entrada de
   la sesión (alerta si salen mensajes pero no entra ninguno en 6 h), entradas atascadas y webhooks con firma inválida.
 
-En una sesión OpenWA compartida se ve la sesión entera (dueño, invitados y lo que no se pudo enrutar) o un solo sistema
-(solo sus filas). Tabla `canal_eventos` (migración `0018`): una fila por mensaje con metadatos, motivo y descriptores
+De una sesión OpenWA compartida se ve la sesión entera (todos sus sistemas y lo que no se pudo enrutar) o un solo sistema
+(solo sus filas); el filtro por sesión usa `canal_eventos.sesion_id`, así que el historial anterior a la migración 0019 y el
+nuevo se ven juntos. Una sesión deshabilitada se ve como motivo `sesion_deshabilitada` en la cola de avisos. Tabla `canal_eventos` (migración `0018`): una fila por mensaje con metadatos, motivo y descriptores
 generados por el servidor (largo, imágenes, duración, tools, `request_id` para cruzar con los logs); el teléfono va como
 HMAC (subclave de `ASISTENTE_CLAVES_MAESTRAS`) más los últimos 4 dígitos, y se busca por esos 4 o por el número completo.
 Nunca guarda texto ni el código de VINCULAR. Se purga a 14 días (o la retención del sistema, si es menor). Solo `admin`
@@ -254,7 +286,7 @@ ve el registro y los avisos (`canal.leer`); el operador y el token de automatiza
 (`/admin/api/canal/resumen`). El flujo anota en una traza por mensaje (`api/canal_traza.py`) que se escribe una vez al
 terminar: un `return` sin instrumentar aparece como `sin_respuesta / desconocido`.
 
-Webhook: `GET/POST /canal/{sistema_id}/webhook` (sin sesión ni CSRF; autentica la firma del proveedor; todo fallo es 403).
+Webhook: `GET/POST /canal/sesion/{sesion_id}/webhook` y `/canal/{id}/webhook` (sistema Meta o ruta heredada; sin sesión ni CSRF; autentica la firma del proveedor; todo fallo es 403).
 El `location /` del nginx de ejemplo ya lo deja pasar (`/admin` y `/panel` siguen cerrados). En dev, un túnel HTTPS
 (cloudflared/ngrok) hacia el puerto 8100. Por ahora un mensaje solo se registra; no se responde.
 

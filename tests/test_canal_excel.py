@@ -21,7 +21,7 @@ async def test_turno_persiste_antes_de_enviar_y_deduplica(monkeypatch, completo,
     repo = NS(historial=AsyncMock(return_value=[]), guardar_turno=AsyncMock())
     if not guarda:
         repo.guardar_turno.side_effect = RuntimeError("persistencia")
-    svc = NS(registro=NS(obtener=lambda _: sistema, secreto=lambda *a: None),
+    svc = NS(registro=NS(obtener=lambda _: sistema, secreto=lambda *a: None, clave_sesion=lambda _: None),
              settings=NS(max_mensaje_chars=1000, max_turnos_historial=10),
              canal_vinculos=NS(tocar=AsyncMock(return_value=datetime.now(UTC))),
              llm_para=lambda _: (None, "modelo"),

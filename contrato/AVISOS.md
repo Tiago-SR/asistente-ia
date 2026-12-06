@@ -25,6 +25,11 @@ texto sale con `*[Nombre del sistema]*` delante si el número está en varios si
 aviso pasa a ser el activo del número, así que la respuesta del usuario le llega a él. El `429` y el `422` siguen siendo
 por sistema.
 
+**Sesión deshabilitada.** Si el operador deshabilita la sesión de OpenWA del sistema (o está en error o sin secretos), los
+avisos no fallan: quedan `pendiente` (con motivo de espera interno `sesion_deshabilitada`) y el asistente los reintenta
+cada 15 minutos hasta que la sesión vuelve; si pasan `caducidad_h` horas, quedan `fallido` (`vencido`). El sistema solo
+ve `estado: pendiente`; no debe reenviar con otro `id_evento`.
+
 ## 1. Endpoints (los implementa el asistente)
 
 | Endpoint | Quién lo llama | Credencial |

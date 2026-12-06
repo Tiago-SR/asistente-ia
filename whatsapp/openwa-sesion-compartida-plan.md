@@ -1,3 +1,6 @@
+> **SUPERADO el 2026-12-06 por [`openwa-sesion-entidad-plan.md`](openwa-sesion-entidad-plan.md).** La sesión pasó a ser una
+> entidad propia (`canal_sesion`), sin dueño ni invitados (`sesion_de` ya no existe). Se conserva solo como historia de las decisiones.
+
 # Sesión de OpenWA compartida entre sistemas (implementado)
 
 Estado: **implementado el 2026-12-05** (migración `0017`, `tests/test_sesion_compartida.py`) y probado de punta a punta

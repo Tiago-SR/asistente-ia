@@ -26,7 +26,8 @@ LEASE_S = 120.0  # mucho mayor que el timeout HTTP del canal (20 s + conexión)
 MAX_INTENTOS = 5  # envíos rechazados «de forma segura» antes de dar el aviso por fallido
 BACKOFF_BASE_S = 60.0
 ESPERA_TOPE_S = 15 * 60  # cuánto se pospone un aviso que chocó con el tope diario
-ESPERA_CONVERSACION_S = 5 * 60  # sesión compartida: el usuario está hablando con otro sistema
+ESPERA_CONVERSACION_S = 5 * 60  # sesión con 2+ sistemas: el usuario está hablando con otro sistema
+ESPERA_SESION_S = 15 * 60  # la sesión está deshabilitada, en error o sin secretos: el aviso espera (vence con caducidad_h)
 SONDEO_S = 5.0
 ETIQUETAS = {"refacturacion_pendiente": "refacturación pendiente", "refacturacion_resultado": "resultado de refacturación"}
 
@@ -73,13 +74,13 @@ async def _enviar(svc: Servicios, a: Aviso, canal) -> None:
         log.warning("avisos %s: %s sin vínculo vigente de ese usuario (destino %s)", sistema_id, a.id_evento, _ult4(a.wa_id))
         await _persistir(svc.avisos.fallido, a.id, "vinculo_no_vigente")
         return
-    sesion = svc.registro.clave_sesion(sistema_id)
+    sesion = svc.registro.clave_sesion(sistema_id) or sistema_id
+    miembros = [s.id for s in svc.registro.miembros(sesion)]
     try:
-        async with candado(sesion, a.wa_id):  # el mismo candado que los turnos de la sesión
+        async with candado(sesion, a.wa_id):  # el mismo candado que los turnos de la sesión (`enrutar`)
             salida = canal
-            if svc.registro.invitados(sesion):
+            if len(miembros) > 1:
                 sistema = svc.registro.obtener(sistema_id)
-                miembros = [s.id for s in svc.registro.miembros(sesion)]
                 if sistema is not None and len(await svc.canal_vinculos.activos_de(a.wa_id, miembros)) > 1:
                     salida = ConNombre(canal, sistema.nombre)
             mid = await _Registrando(salida, svc, sistema_id, clase="aviso", aviso_id=a.id).enviar_texto(
@@ -102,7 +103,7 @@ async def _enviar(svc: Servicios, a: Aviso, canal) -> None:
         return
     log.info("avisos %s: enviado %s id=%s destino %s", sistema_id, a.id_evento, mid, _ult4(a.wa_id))
     await _persistir(svc.avisos.enviado, a.id, mid)
-    if svc.registro.invitados(sesion):  # la respuesta del usuario va al sistema del aviso (no toca la vigencia)
+    if len(miembros) > 1:  # la respuesta del usuario va al sistema del aviso (no toca la vigencia)
         await _persistir(svc.canal_vinculos.elegir, sistema_id, a.wa_id)
     await _contexto(svc, a)
 
@@ -127,27 +128,34 @@ async def procesar_uno(svc: Servicios, canal_para: Callable = canal_de) -> bool:
         sistema = svc.registro.obtener(a.sistema_id)
         cfg = sistema.avisos if sistema else None
         canal = canal_para(svc, a.sistema_id) if cfg and cfg.habilitado else None
-        if canal is None or getattr(sistema.canal_mensajeria, "proveedor", None) != "openwa":
+        cm = sistema.canal_mensajeria if sistema else None
+        sesion = svc.registro.clave_sesion(a.sistema_id)
+        ses = svc.registro.sesion(sesion) if sesion else None
+        if (canal is None and cfg and cfg.habilitado and getattr(cm, "proveedor", None) == "openwa" and ses is not None
+                and a.sistema_id not in svc.registro.advertencias):
+            # La sesión existe pero no puede enviar (deshabilitada, en error o sin secretos): el aviso espera.
+            await almacen.diferir(a.id, ahora + timedelta(seconds=ESPERA_SESION_S), "sesion_deshabilitada")
+            log.info("avisos %s: la sesión %s no está disponible, %s queda en espera", a.sistema_id, sesion, a.id_evento)
+            continue
+        if canal is None or getattr(cm, "proveedor", None) != "openwa" or sesion is None:
             motivo = "avisos_deshabilitados" if not (cfg and cfg.habilitado) else "canal_no_disponible"
             if (await almacen.reclamar(a.id, LEASE_S)) is not None:
                 await _persistir(almacen.fallido, a.id, motivo)
                 return True
             continue
-        # Sesión compartida: el espaciado y el tope por número son del número de WhatsApp (todos los sistemas de la
-        # sesión, incluido el dueño aunque esté deshabilitado), más un tope de la sesión. Sin invitados, como siempre.
-        sesion = svc.registro.clave_sesion(a.sistema_id)
-        invitados = svc.registro.invitados(sesion)
-        ids: str | list[str] = [sesion, *invitados] if invitados else a.sistema_id
+        # El espaciado y el tope por número son del número de WhatsApp: todos los sistemas de la sesión, también los
+        # deshabilitados (con uno solo es lo mismo que por sistema). Con 2+, además un tope de la sesión.
+        ids = list(svc.registro.miembros_todos(sesion))
+        compartida = len(ids) >= 2
         ultimo = await almacen.ultimo_envio(ids)
         if ultimo is not None and (ahora - ultimo).total_seconds() < random.uniform(cfg.pausa_min_s, cfg.pausa_max_s):
             continue  # espaciado entre envíos, con jitter
-        cfg_sesion = svc.registro.sesion_owa(sesion)
-        tope_sesion = (cfg_sesion.tope_avisos_sesion if cfg_sesion else None) or TOPE_AVISOS_SESION
+        tope_sesion = (ses.config.tope_avisos_sesion if ses and ses.config else None) or TOPE_AVISOS_SESION
         if await almacen.enviados_24h(ids, a.wa_id) >= cfg.tope_diario_numero:
             tope = "tope_numero"
         elif await almacen.enviados_24h(a.sistema_id) >= cfg.tope_diario_sistema:
             tope = "tope_sistema"
-        elif invitados and await almacen.enviados_24h(ids) >= tope_sesion:
+        elif compartida and await almacen.enviados_24h(ids) >= tope_sesion:
             tope = "tope_sesion"
         else:
             tope = None
@@ -155,7 +163,7 @@ async def procesar_uno(svc: Servicios, canal_para: Callable = canal_de) -> bool:
             await almacen.diferir(a.id, ahora + timedelta(seconds=ESPERA_TOPE_S), tope)
             log.info("avisos %s: %s alcanzado, %s queda en espera (destino %s)", a.sistema_id, tope, a.id_evento, _ult4(a.wa_id))
             continue
-        if invitados and await _hablando_con_otro(svc, sesion, a):
+        if len(svc.registro.miembros(sesion)) > 1 and await _hablando_con_otro(svc, sesion, a):
             await almacen.diferir(a.id, ahora + timedelta(seconds=ESPERA_CONVERSACION_S), "conversando")
             log.info("avisos %s: %s espera, el destino %s conversa con otro sistema", a.sistema_id, a.id_evento, _ult4(a.wa_id))
             continue

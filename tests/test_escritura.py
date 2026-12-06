@@ -221,7 +221,7 @@ async def test_tool_guarda_solo_excepciones_y_aparece_en_el_registro(sesiones):
     assert est == {"ver": False}
     async with sesiones() as s:
         assert len((await s.execute(select(ToolEstado))).scalars().all()) == 1
-    _, entradas = await leer_registro(sesiones, CIFRADOR)
+    _, entradas, _ = await leer_registro(sesiones, CIFRADOR)
     assert entradas[0].config["tool_estado"] == {"ver": False}
     assert (await _codigo(escritura.fijar_tool(sesiones, "acme", "mal nombre", True, False, por="ana"))).estado == 422
     assert (await _codigo(escritura.fijar_tool(sesiones, "no", "ver", True, True, por="ana"))).estado == 404

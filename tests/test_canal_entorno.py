@@ -5,7 +5,7 @@ import json
 import httpx
 import pytest
 
-from asistente.core.canales.config import CanalMetaConfig, CanalOpenWAConfig
+from asistente.core.canales.config import CanalMetaConfig, SesionOpenWAConfig
 from asistente.core.canales.meta import CanalMeta
 from asistente.core.canales.openwa import CanalOpenWA
 
@@ -28,7 +28,7 @@ async def test_marca_en_payloads(monkeypatch, entorno, prefijo):
     async with httpx.AsyncClient(transport=httpx.MockTransport(responder)) as http:
         meta = CanalMeta(CanalMetaConfig(proveedor="meta", phone_number_id="12345"),
                          "token", "secret", "verify", http)
-        openwa = CanalOpenWA(CanalOpenWAConfig(
+        openwa = CanalOpenWA(SesionOpenWAConfig(
             proveedor="openwa", base_url="http://openwa", session_id="test"),
             "key", "secret", http)
         await meta.enviar_texto("12345", "Hola")

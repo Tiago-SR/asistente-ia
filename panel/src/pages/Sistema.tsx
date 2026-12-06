@@ -26,12 +26,10 @@ const CAMPOS_SECRETOS: Record<string, string> = {
   wa_token: 'WhatsApp (Meta): token permanente del System User',
   wa_app_secret: 'WhatsApp (Meta): App Secret (valida la firma del webhook)',
   wa_verify_token: 'WhatsApp (Meta): verify token (handshake del webhook)',
-  owa_api_key: 'OpenWA: API key (cabecera X-API-Key)',
-  owa_webhook_secret: 'OpenWA: secret del webhook (firma HMAC; sin él el canal no se activa)',
 }
 
-// Secretos del canal de mensajería: van dentro de su sección, no en «Secretos».
-const SECRETOS_CANAL_UI = ['token_canal', 'wa_token', 'wa_app_secret', 'wa_verify_token', 'owa_api_key', 'owa_webhook_secret']
+// Secretos del canal de mensajería: van dentro de su sección, no en «Secretos». Los de OpenWA son de la sesión.
+const SECRETOS_CANAL_UI = ['token_canal', 'wa_token', 'wa_app_secret', 'wa_verify_token']
 
 const leer = (o: Config, ruta: string): unknown => ruta.split('.').reduce<any>((a, k) => a?.[k], o) // eslint-disable-line @typescript-eslint/no-explicit-any
 
@@ -77,6 +75,7 @@ export function Sistema({ id, yo, ir }: { id: string; yo: Yo; ir: (r: string) =>
   const [nombreConf, setNombreConf] = useState('')
   const [elegirAcc, setElegirAcc] = useState(false)
   const [verTools, setVerTools] = useState(false)
+  const [cambioNumero, setCambioNumero] = useState<number | null>(null) // vínculos que se desactivarían
   const puede = yo.rol === 'admin'
 
   const cargarTools = useCallback(
@@ -141,34 +140,38 @@ export function Sistema({ id, yo, ir }: { id: string; yo: Yo; ir: (r: string) =>
     else c.canal_mensajeria = { ...(c.canal_mensajeria as object | undefined), proveedor: p }
     setConfig(c)
   }
-  // Sesión OpenWA: propia (base_url + session_id) o la de otro sistema (sesion_de), nunca ambas.
-  const sesionDe = String(leer(config, 'canal_mensajeria.sesion_de') ?? '')
-  const invitados = vista.invitados ?? []
-  const elegirSesion = (dueno: string) => {
-    const c = structuredClone(config)
-    const canal = { ...(c.canal_mensajeria as Config) }
-    if (dueno === '') delete canal.sesion_de
-    else {
-      canal.sesion_de = dueno
-      delete canal.base_url
-      delete canal.session_id
-      delete canal.tope_avisos_sesion
-    }
-    c.canal_mensajeria = canal
-    setConfig(c)
-  }
+  // OpenWA: el sistema se une a una sesión de mensajería (la conexión con OpenWA es de la sesión) con su prefijo.
+  const sesionElegida = String(leer(config, 'canal_mensajeria.sesion') ?? '')
+  const prefijo = String(leer(config, 'canal_mensajeria.prefijo') ?? '')
   const campoPrefijo = () => (
     <div className="grid gap-2">
       <Label htmlFor="canal_mensajeria.prefijo">
-        Prefijo de vinculación (2 a 8 letras mayúsculas; obligatorio si la sesión es compartida, único en la sesión)
+        Prefijo de vinculación (obligatorio: 2 a 8 letras, único entre sistemas; el anfitrión debe emitir{' '}
+        <span className="font-mono">VINCULAR {prefijo || 'PREFIJO'}-…</span>)
       </Label>
-      <Input id="canal_mensajeria.prefijo" disabled={!puede} value={String(leer(config, 'canal_mensajeria.prefijo') ?? '')}
+      <Input id="canal_mensajeria.prefijo" disabled={!puede} value={prefijo}
         placeholder="Ej.: SGAPAT" maxLength={8}
         onChange={(e) => setConfig(poner(config, 'canal_mensajeria.prefijo', e.target.value.toUpperCase().replace(/[^A-Z]/g, '')))} />
+      {puede && Boolean(leer(vista.config, 'canal_mensajeria.prefijo')) && prefijo !== leer(vista.config, 'canal_mensajeria.prefijo') && (
+        <p className="text-sm text-muted-foreground">
+          Al cambiar el prefijo, el anfitrión debe emitir los códigos con el nuevo; los vínculos existentes siguen.
+        </p>
+      )}
     </div>
   )
+  // ¿Cambia el número de WhatsApp? (dejar la sesión por otra, por Meta o por ninguno, o pasar de Meta a una sesión)
+  const numeroDe = (c: Config) => {
+    const p = leer(c, 'canal_mensajeria.proveedor')
+    return p === 'openwa' ? `s:${leer(c, 'canal_mensajeria.sesion') ?? ''}` : p === 'meta' ? 'meta' : ''
+  }
+  const cambiaNumero = (() => {
+    const antes = numeroDe(vista.config)
+    const despues = numeroDe(config)
+    return (antes.startsWith('s:') && despues !== antes) || (antes === 'meta' && despues.startsWith('s:'))
+  })()
   const probarCanal = async () => {
     setPrueba(null)
+    // con OpenWA prueba la sesión del sistema
     try {
       const r = await api<{ ok: boolean; numero?: string; nombre?: string; error?: string }>('POST', `/sistemas/${id}/canal/probar`)
       setPrueba(r.ok ? `Conexión correcta: ${r.nombre ?? ''} ${r.numero ?? ''}` : `Falló: ${r.error}`)
@@ -225,8 +228,12 @@ export function Sistema({ id, yo, ir }: { id: string; yo: Yo; ir: (r: string) =>
     )
   }
 
-  const guardar = (ev?: React.FormEvent) => {
+  const guardar = (ev?: React.FormEvent, confirmar = false) => {
     ev?.preventDefault()
+    if (cambiaNumero && !confirmar) {
+      setCambioNumero(vista.vinculos_activos ?? 0)
+      return
+    }
     const secretos: Record<string, string> = {}
     // `s:<campo>` es lo escrito en la fila de un secreto (se guarda con su propio botón), no va en este PUT
     for (const [k, v] of Object.entries(nuevos)) if (v && !k.startsWith('s:')) secretos[k] = v
@@ -234,7 +241,15 @@ export function Sistema({ id, yo, ir }: { id: string; yo: Yo; ir: (r: string) =>
     const adj = { ...(config.adjuntos as Record<string, unknown> | undefined) }
     for (const k of ['max_archivos', 'max_kb']) if (adj[k] === '') adj[k] = null
     const cfg = config.adjuntos ? { ...config, adjuntos: adj } : config
-    void escribir(() => api('PUT', `/sistemas/${id}`, { version: vista.version, config: cfg, secretos }), 'Configuración guardada.')
+    void escribir(async () => {
+      try {
+        return await api('PUT', `/sistemas/${id}`, { version: vista.version, config: cfg, secretos, ...(confirmar ? { confirmar } : {}) })
+      } catch (e) {
+        // otro admin pudo agregar vínculos: el servidor manda la cantidad vigente y se vuelve a preguntar
+        if (e instanceof ApiError && e.code === 'cambio_de_sesion') setCambioNumero(Number(e.data.vinculos_activos ?? 0))
+        throw e
+      }
+    }, 'Configuración guardada.')
   }
 
   return (
@@ -253,6 +268,14 @@ export function Sistema({ id, yo, ir }: { id: string; yo: Yo; ir: (r: string) =>
       {error && <Alert variant="destructive"><AlertDescription>{error}</AlertDescription></Alert>}
       {ok && <Alert><AlertDescription>{ok}</AlertDescription></Alert>}
       {vista.error && <Alert variant="destructive"><AlertDescription>{vista.error}</AlertDescription></Alert>}
+      {vista.advertencia && (
+        <Alert variant="destructive">
+          <AlertDescription>
+            Sin canal de mensajería: {vista.advertencia}. El sistema sigue habilitado (el widget funciona); revise la
+            sesión y el prefijo en la sección Canal de mensajería.
+          </AlertDescription>
+        </Alert>
+      )}
       {!puede && <Alert><AlertDescription>Su rol es de solo lectura.</AlertDescription></Alert>}
       {vista.config.canal_mensajeria && !vista.secretos.token_canal?.configurado && (
         <Alert>
@@ -402,46 +425,28 @@ export function Sistema({ id, yo, ir }: { id: string; yo: Yo; ir: (r: string) =>
                 </Alert>
                 <div className="grid gap-2">
                   <Label htmlFor="sesion">Sesión de WhatsApp</Label>
-                  <Select id="sesion" disabled={!puede || invitados.length > 0} value={sesionDe}
-                    onChange={(e) => elegirSesion(e.target.value)}>
-                    <option value="">Sesión propia (este sistema es el dueño)</option>
-                    {(vista.sesiones_openwa ?? []).map((s) => (
-                      <option key={s.id} value={s.id}>
-                        Usar la sesión de {s.id}{s.prefijo ? ` (prefijo ${s.prefijo})` : ' (sin prefijo)'}{s.habilitado ? '' : ' · deshabilitado'}
-                      </option>
+                  <Select id="sesion" disabled={!puede} value={sesionElegida}
+                    onChange={(e) => setConfig(poner(config, 'canal_mensajeria.sesion', e.target.value))}>
+                    <option value="">Elegir una sesión…</option>
+                    {(vista.sesiones ?? []).map((s) => (
+                      <option key={s.id} value={s.id}>{s.nombre} ({s.id})</option>
                     ))}
                   </Select>
-                </div>
-                {sesionDe === '' && (
-                  <>
-                    {campo('canal_mensajeria.base_url', 'URL del servidor OpenWA (un host interno debe figurar en ASISTENTE_HOSTS_INTERNOS_PERMITIDOS)')}
-                    {campo('canal_mensajeria.session_id', 'ID de la sesión de OpenWA')}
+                  {(vista.sesiones ?? []).length === 0 && (
                     <p className="text-sm text-muted-foreground">
-                      Registre en OpenWA un webhook a <span className="font-mono">/canal/{id}/webhook</span> con el evento
-                      message.received y el mismo secret que cargue abajo. Active RESOLVE_LID_TO_PHONE=true en OpenWA.
+                      No hay sesiones: créela en <a href="#/sesiones" className="underline">Sesiones</a>.
                     </p>
-                  </>
-                )}
+                  )}
+                  {sesionElegida && (
+                    <p className="text-sm text-muted-foreground">
+                      La conexión con OpenWA, el webhook y sus secretos son de la sesión:{' '}
+                      <a href={`#/sesiones/${sesionElegida}`} className="underline">ver la sesión</a>. Aquí solo hace
+                      falta el token de canal. Si un número está en varios sistemas, elige con{' '}
+                      <span className="font-mono">CAMBIAR &lt;PREFIJO&gt;</span>. «Probar conexión» prueba la sesión.
+                    </p>
+                  )}
+                </div>
                 {campoPrefijo()}
-                {sesionDe !== '' && (
-                  <p className="text-sm text-muted-foreground">
-                    Usa el número, el webhook y los secretos de OpenWA de <span className="font-mono">{sesionDe}</span>: aquí solo
-                    hace falta el token de canal. Los usuarios vinculan con <span className="font-mono">VINCULAR {String(leer(config, 'canal_mensajeria.prefijo') ?? 'PREFIJO')}-…</span>;
-                    si un número está en varios sistemas, elige con <span className="font-mono">CAMBIAR &lt;PREFIJO&gt;</span>.
-                    «Probar conexión» prueba la sesión de {sesionDe}.
-                  </p>
-                )}
-                {invitados.length > 0 && (
-                  <Alert>
-                    <AlertDescription className="grid gap-2">
-                      <span>
-                        La sesión de este sistema la usan también: <span className="font-mono">{invitados.join(', ')}</span>.
-                        Deshabilitar este sistema no los corta; perder la sesión de OpenWA, sí. No se puede quitar el canal ni el prefijo.
-                      </span>
-                      {campo('canal_mensajeria.tope_avisos_sesion', 'Avisos de toda la sesión en 24 h (vacío = 200)', 'number')}
-                    </AlertDescription>
-                  </Alert>
-                )}
               </div>
             )}
             {proveedor !== '' && (
@@ -586,6 +591,25 @@ export function Sistema({ id, yo, ir }: { id: string; yo: Yo; ir: (r: string) =>
           <DialogFooter>
             <Button type="button" variant="outline" onClick={() => setElegirAcc(false)}>Cerrar</Button>
             <Button type="button" disabled={!hayCambios || !puede} onClick={() => { setElegirAcc(false); guardar() }}>Guardar</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog open={cambioNumero !== null} onOpenChange={(o) => { if (!o) setCambioNumero(null) }}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Cambiar de número de WhatsApp</DialogTitle>
+            <DialogDescription>
+              El sistema pasa a otro número (otra sesión, otro canal o ninguno). Se desactivan sus{' '}
+              {cambioNumero ?? 0} vínculo(s) activo(s): cada usuario tiene que volver a vincular su número escribiendo
+              {' '}<span className="font-mono">VINCULAR {prefijo || 'PREFIJO'}-…</span> al número nuevo. Los avisos
+              pendientes de esos vínculos no se enviarán.
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button type="button" variant="outline" onClick={() => setCambioNumero(null)}>Cancelar</Button>
+            <Button type="button" variant="destructive"
+              onClick={() => { setCambioNumero(null); guardar(undefined, true) }}>Cambiar y desactivar vínculos</Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>

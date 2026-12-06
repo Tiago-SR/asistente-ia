@@ -75,7 +75,10 @@ Se retoma con el panel cerrado (ya lo está). Objetivo: app instalable de escrit
 
 ## Panel de administración
 
-- **Grupos de sistemas (idea, 2026-12-05; consultar al `asesor` antes).** Hay 15 sistemas y 14 son instancias de SGAgro:
+- **Sesión de OpenWA como entidad (hecho 2026-12-06; README, «Sesión de OpenWA compartida»).** Reemplaza el modelo de dueño e
+  invitados. **Lo siguiente es Grupos de sistemas** (abajo), que ahora parte de sesiones ya iguales.
+
+- **Grupos de sistemas (idea, 2026-12-05; consultar al `asesor` antes). Es lo siguiente.** Hay 15 sistemas y 14 son instancias de SGAgro:
   mismo código y mismo manifiesto (13 tools), solo cambian `id`, `nombre`, `base_url` (`https://<cliente>.sgagro.uy/public`),
   orígenes y secretos. Hoy cada cambio común (LLM, funciones, acciones, tools por WhatsApp, avisos, zona horaria,
   `prompt_dominio`, sesión OpenWA compartida) se repite a mano 11–14 veces y es fácil que las instancias diverjan.
@@ -91,10 +94,10 @@ Se retoma con el panel cerrado (ya lo está). Objetivo: app instalable de escrit
     es propio, y decidir qué pasa con `exportar-yaml` e `importar-yaml`. Más cara; hacerla solo si A no alcanza.
   - **Lo que nunca se comparte:** los secretos (`auth_hs256` o la clave pública, `token_manifiesto`, `token_canal`,
     `token_avisos`). Son por instancia, para aislar a los clientes. Tampoco el prefijo de vinculación, que es único por
-    instancia (`whatsapp/openwa-sesion-compartida-plan.md`). Una acción masiva puede *pedir* cargar un secreto en cada
+    instancia (`whatsapp/openwa-sesion-entidad-plan.md`). Una acción masiva puede *pedir* cargar un secreto en cada
     miembro, pero cada uno con su propio valor.
-  - **Relación con OpenWA:** sumar las instancias de SGAgro como invitados de la sesión de `fiscalst` es el primer caso de
-    uso (prefijo, `sesion_de`, tools por WhatsApp y avisos en 11 sistemas). Patrinal se hace a mano; conviene tener la
+  - **Relación con OpenWA:** sumar las instancias de SGAgro como miembros de la sesión `principal` es el primer caso de
+    uso (prefijo, sesión, tools por WhatsApp y avisos en 11 sistemas). Patrinal se hace a mano; conviene tener la
     opción A antes de sumar el resto.
   - **Extras:** en la lista de Sistemas, filtrar y agrupar por grupo, y mostrar las diferencias de cada miembro respecto
     al resto del grupo (detectar instancias que divergieron). Métricas por grupo.

@@ -22,14 +22,13 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.exc import DBAPIError
 
 from asistente import precios
-from asistente.api.canal import canal_de
-from asistente.api.canal_flujo import prefijo_de
+from asistente.api.canal import canal_de, canal_de_sesion
 from asistente.api.deps import servicios
 from asistente.api.errores import ErrorApi
 from asistente.core.canales.base import MOTIVOS_FALLO, ErrorCanal
 from asistente.core.red import resolver_dns
 from asistente.servicios import Servicios, reglas_red
-from asistente.sistemas import escritura
+from asistente.sistemas import escritura, escritura_sesion
 from asistente.sistemas.escritura import ErrorEscritura
 from asistente.sistemas.manifiesto import NOMBRE_DESTRUCTIVO_RE, ManifiestoInvalido
 from asistente.sistemas.permisos import tool_permitida
@@ -184,6 +183,33 @@ class _Actualizar(BaseModel):
     version: int = Field(ge=1)
     config: dict
     secretos: _Secretos = Field(default_factory=_Secretos, repr=False)
+    confirmar: bool = False  # cambio de número: desactiva los vínculos del sistema (409 `cambio_de_sesion` sin él)
+
+
+class _SecretosSesion(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=False)
+    owa_api_key: str | None = Field(default=None, max_length=4096, repr=False)
+    owa_webhook_secret: str | None = Field(default=None, max_length=4096, repr=False)
+
+
+class _CrearSesion(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    id: str = Field(max_length=64)
+    nombre: str = Field(max_length=200)
+    habilitada: bool = True
+    config: dict
+    secretos: _SecretosSesion = Field(default_factory=_SecretosSesion, repr=False)
+
+
+class _ActualizarSesion(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    version: int = Field(ge=1)
+    nombre: str | None = Field(default=None, max_length=200)
+    habilitada: bool | None = None
+    config: dict | None = None
+    ruta_heredada: None = Field(default=None)  # solo para quitarla (`null`); ver `escritura_sesion`
+    confirmar: bool = False
+    secretos: _SecretosSesion = Field(default_factory=_SecretosSesion, repr=False)
 
 
 class _Secreto(BaseModel):
@@ -342,7 +368,8 @@ async def _sistemas_bd(svc: Servicios) -> dict:
     for f in filas:
         activo = svc.registro.obtener(f["id"]) is not None
         estado.append({**f, "activo": activo,
-                       "ultimo_error": None if activo else svc.registro.errores.get(f["id"])})
+                       "ultimo_error": None if activo else svc.registro.errores.get(f["id"]),
+                       "advertencia": svc.registro.advertencias.get(f["id"])})
     return {"sistemas": estado, "invalidos": svc.registro.errores}
 
 
@@ -361,44 +388,16 @@ def _verificar_adjuntos(config: dict, svc: Servicios) -> None:
             raise ErrorApi(422, f"adjuntos_{campo}_sobre_el_techo")
 
 
-def _verificar_sesion(sistema_id: object, config: dict, svc: Servicios) -> None:
-    """Sesión OpenWA compartida (`whatsapp/openwa-sesion-compartida-plan.md`), con un error claro al guardar. El
-    registro lo vuelve a validar al cargar (y entonces descarta al invitado, nunca al dueño)."""
-    canal = config.get("canal_mensajeria")
-    canal = canal if isinstance(canal, dict) else {}
-    openwa = canal.get("proveedor") == "openwa"
-    prefijo, dueno = canal.get("prefijo"), canal.get("sesion_de")
-    invitados = svc.registro.invitados(sistema_id) if isinstance(sistema_id, str) else ()
-    if invitados:
-        # Dueño con invitados: no puede soltar la sesión ni quedarse sin prefijo (cortaría a todos).
-        if not openwa or dueno or not prefijo:
-            raise ErrorApi(409, "sesion_con_invitados", datos={"invitados": list(invitados)})
-        if any(prefijo_de(svc.registro.obtener(i)) == prefijo for i in invitados):
-            raise ErrorApi(409, "prefijo_repetido")
-    if not (openwa and dueno):
-        return
-    sesion = svc.registro.sesion_owa(dueno)
-    if dueno == sistema_id or sesion is None:
-        raise ErrorApi(422, "sesion_inexistente")
-    if not sesion.prefijo:
-        raise ErrorApi(422, "dueno_sin_prefijo")
-    if not prefijo:
-        raise ErrorApi(422, "prefijo_obligatorio")
-    otros = [prefijo_de(svc.registro.obtener(i)) for i in svc.registro.invitados(dueno) if i != sistema_id]
-    if prefijo == sesion.prefijo or prefijo in otros:
-        raise ErrorApi(409, "prefijo_repetido")
-
-
 async def _verificar_destinos(config: dict, svc: Servicios) -> None:
     """Rechaza al guardar una URL que el servicio no podría usar (loopback, red privada o metadatos que no figuren
     en ASISTENTE_HOSTS_INTERNOS_PERMITIDOS) para dar un error claro. No es el control: ese ocurre al conectar
     (`core/red.py`), con la IP resuelta en ese momento. Un nombre que aún no resuelve se acepta."""
     reglas = reglas_red(svc.settings)
-    auth, llm, canal = config.get("auth"), config.get("llm"), config.get("canal_mensajeria")
+    auth, llm = config.get("auth"), config.get("llm")
     for campo, url in (("base_url", config.get("base_url")),
                        ("auth.jwks_url", auth.get("jwks_url") if isinstance(auth, dict) else None),
                        ("llm.base_url", llm.get("base_url") if isinstance(llm, dict) else None),
-                       ("canal_mensajeria.base_url", canal.get("base_url") if isinstance(canal, dict) else None)):
+                       ("config.base_url", config.get("sesion_base_url"))):  # el de una sesión de mensajería
         if not isinstance(url, str) or not url:
             continue
         try:
@@ -432,7 +431,6 @@ async def crear_sistema(request: Request, datos: _Crear,
     assert svc.sesiones is not None
     _verificar_adjuntos(datos.config, svc)
     await _verificar_destinos(datos.config, svc)
-    _verificar_sesion(datos.config.get("id"), datos.config, svc)
     try:
         r = await escritura.crear_sistema(svc.sesiones, datos.config, por=a.nombre, ip=_ip(request))
     except ErrorEscritura as e:
@@ -450,9 +448,11 @@ async def sistema(sistema_id: str, svc: Servicios = _LEER) -> dict:
         raise _fallo(e) from None
     return {**vista, "activo": svc.registro.obtener(sistema_id) is not None,
             "error": svc.registro.errores.get(sistema_id),
-            # Sesión OpenWA compartida: a qué sesiones puede unirse y quiénes usan la suya.
-            "sesiones_openwa": [x for x in svc.registro.sesiones_openwa() if x["id"] != sistema_id],
-            "invitados": list(svc.registro.invitados(sistema_id))}
+            "advertencia": svc.registro.advertencias.get(sistema_id),
+            # Sesiones de mensajería a las que puede unirse (selector del canal OpenWA) y cuántos vínculos se
+            # desactivarían al cambiar de número (diálogo de confirmación).
+            "sesiones": [{"id": x.id, "nombre": x.nombre} for x in svc.registro.sesiones()],
+            "vinculos_activos": await escritura.contar_vinculos(svc.sesiones, sistema_id)}
 
 
 @router.put("/sistemas/{sistema_id}")
@@ -462,14 +462,13 @@ async def actualizar_sistema(sistema_id: str, datos: _Actualizar, request: Reque
     assert svc.sesiones is not None
     _verificar_adjuntos(datos.config, svc)
     await _verificar_destinos(datos.config, svc)
-    _verificar_sesion(sistema_id, datos.config, svc)
     try:
         r = await escritura.actualizar_sistema(
             svc.sesiones, svc.cifrador, sistema_id, datos.config, datos.version,
             token_manifiesto=datos.secretos.token_manifiesto, llm_api_key=datos.secretos.llm_api_key,
             auth_hs256=datos.secretos.auth_hs256, token_canal=datos.secretos.token_canal,
             token_avisos=datos.secretos.token_avisos, token_avisos_anterior=datos.secretos.token_avisos_anterior,
-            por=a.nombre, ip=_ip(request))
+            confirmar=datos.confirmar, por=a.nombre, ip=_ip(request))
     except ErrorEscritura as e:
         raise _fallo(e) from None
     return await _tras_escribir(svc, r)
@@ -499,6 +498,127 @@ async def borrar_secreto(sistema_id: str, campo: str, request: Request, version:
     except ErrorEscritura as e:
         raise _fallo(e) from None
     return await _tras_escribir(svc, r)
+
+
+# --- Sesiones de mensajería (`whatsapp/openwa-sesion-entidad-plan.md`) ---
+
+def _estado_sesion(svc: Servicios, sesion_id: str, secretos: list[str] | dict) -> str:
+    """`error` (config inválida o secreto que no descifra), `incompleta` (faltan secretos) u `ok`."""
+    cargada = svc.registro.sesion(sesion_id)
+    if cargada is not None and cargada.error:
+        return "error"
+    configurados = set(secretos) if isinstance(secretos, list) else {c for c, v in secretos.items() if v["configurado"]}
+    return "ok" if {"owa_api_key", "owa_webhook_secret"} <= configurados else "incompleta"
+
+
+@router.get("/sesiones")
+async def sesiones(svc: Servicios = _LEER) -> dict:
+    assert svc.sesiones is not None
+    filas = await escritura_sesion.listar(svc.sesiones)
+    return {"sesiones": [{"id": f["id"], "nombre": f["nombre"], "habilitada": f["habilitada"],
+                          "estado": _estado_sesion(svc, f["id"], f["secretos"]), "miembros": f["miembros"],
+                          "webhook": f["webhook"], "ruta_heredada": f["ruta_heredada"],
+                          "error": (c.error if (c := svc.registro.sesion(f["id"])) else None)} for f in filas]}
+
+
+@router.get("/sesiones/{sesion_id}")
+async def sesion(sesion_id: str, svc: Servicios = _LEER) -> dict:
+    assert svc.sesiones is not None
+    try:
+        vista = await escritura_sesion.leer(svc.sesiones, sesion_id)
+    except ErrorEscritura as e:
+        raise _fallo(e) from None
+    cargada = svc.registro.sesion(sesion_id)
+    return {**vista, "estado": _estado_sesion(svc, sesion_id, vista["secretos"]),
+            "error": cargada.error if cargada else None}
+
+
+async def _destino_sesion(config: dict | None, svc: Servicios) -> None:
+    if isinstance(config, dict):
+        await _verificar_destinos({"sesion_base_url": config.get("base_url")}, svc)
+
+
+@router.post("/sesiones", status_code=201)
+async def crear_sesion(datos: _CrearSesion, request: Request, svc: Servicios = _ESCRIBIR) -> dict:
+    assert svc.sesiones is not None
+    await _destino_sesion(datos.config, svc)
+    try:
+        r = await escritura_sesion.crear_sesion(
+            svc.sesiones, svc.cifrador, datos.id, datos.nombre, datos.config, habilitada=datos.habilitada,
+            secretos=datos.secretos.model_dump(), por=request.state.actor.nombre, ip=_ip(request))
+    except ErrorEscritura as e:
+        raise _fallo(e) from None
+    return await _tras_escribir(svc, r)
+
+
+@router.put("/sesiones/{sesion_id}")
+async def actualizar_sesion(sesion_id: str, datos: _ActualizarSesion, request: Request,
+                            svc: Servicios = _ESCRIBIR) -> dict:
+    assert svc.sesiones is not None
+    await _destino_sesion(datos.config, svc)
+    cuerpo = datos.model_dump(include={"nombre", "habilitada", "config"}, exclude_none=True)
+    if "ruta_heredada" in datos.model_fields_set:
+        cuerpo["ruta_heredada"] = None
+    try:
+        r = await escritura_sesion.actualizar_sesion(
+            svc.sesiones, svc.cifrador, sesion_id, cuerpo, datos.version, confirmar=datos.confirmar,
+            secretos=datos.secretos.model_dump(), por=request.state.actor.nombre, ip=_ip(request))
+    except ErrorEscritura as e:
+        raise _fallo(e) from None
+    return await _tras_escribir(svc, r)
+
+
+@router.put("/sesiones/{sesion_id}/secretos/{campo}")
+async def guardar_secreto_sesion(sesion_id: str, campo: str, datos: _Secreto, request: Request,
+                                 svc: Servicios = _ESCRIBIR) -> dict:
+    assert svc.sesiones is not None
+    try:
+        r = await escritura_sesion.guardar_secreto_sesion(svc.sesiones, svc.cifrador, sesion_id, campo, datos.valor,
+                                                          datos.version, por=request.state.actor.nombre,
+                                                          ip=_ip(request))
+    except ErrorEscritura as e:
+        raise _fallo(e) from None
+    return await _tras_escribir(svc, r)
+
+
+@router.delete("/sesiones/{sesion_id}/secretos/{campo}")
+async def borrar_secreto_sesion(sesion_id: str, campo: str, request: Request, version: int = Query(ge=1),
+                                confirmar: bool = False, svc: Servicios = _ESCRIBIR) -> dict:
+    assert svc.sesiones is not None
+    try:
+        r = await escritura_sesion.borrar_secreto_sesion(svc.sesiones, sesion_id, campo, version, confirmar=confirmar,
+                                                         por=request.state.actor.nombre, ip=_ip(request))
+    except ErrorEscritura as e:
+        raise _fallo(e) from None
+    return await _tras_escribir(svc, r)
+
+
+@router.delete("/sesiones/{sesion_id}")
+async def eliminar_sesion(sesion_id: str, request: Request, version: int = Query(ge=1),
+                          svc: Servicios = _ESCRIBIR) -> dict:
+    assert svc.sesiones is not None
+    try:
+        r = await escritura_sesion.eliminar_sesion(svc.sesiones, sesion_id, version, por=request.state.actor.nombre,
+                                                   ip=_ip(request))
+    except ErrorEscritura as e:
+        raise _fallo(e) from None
+    return await _tras_escribir(svc, r)
+
+
+@router.post("/sesiones/{sesion_id}/probar")
+async def probar_sesion(sesion_id: str, request: Request, svc: Servicios = _ESCRIBIR) -> dict:
+    if svc.registro.sesion(sesion_id) is None:
+        raise ErrorApi(404, "sesion_inexistente")
+    canal = canal_de_sesion(svc, sesion_id)  # aunque esté deshabilitada
+    if canal is None:
+        raise ErrorApi(409, "canal_sin_configurar")
+    try:
+        r = {"ok": True, **await canal.probar()}
+    except ErrorCanal as e:
+        r = {"ok": False, "error": str(e)}
+    await _store(svc).auditar(request.state.actor.nombre, "sesion_probar", escritura_sesion.objetivo(sesion_id),
+                              despues={"ok": r["ok"]}, ip=_ip(request))
+    return r
 
 
 def _falla_admin(e: ErrorAdmin) -> ErrorApi:
@@ -877,7 +997,8 @@ async def uso(
 async def probar_canal(sistema_id: str, request: Request, svc: Servicios = _ESCRIBIR) -> dict:
     if svc.registro.obtener(sistema_id) is None:
         raise ErrorApi(404, "sistema_inexistente")
-    canal = canal_de(svc, sistema_id, habilitado=False)
+    sesion = svc.registro.clave_sesion(sistema_id)  # OpenWA: se prueba la sesión, aunque esté deshabilitada
+    canal = canal_de_sesion(svc, sesion) if sesion else canal_de(svc, sistema_id, habilitado=False)
     if canal is None:
         raise ErrorApi(409, "canal_sin_configurar")
     try:
@@ -950,8 +1071,8 @@ async def errores_canal(sistema_id: str, svc: Servicios = _LEER) -> dict:
 
 
 # --- Registro de mensajería (panel → Mensajería) ---
-# Sin contenido (opción A+D): metadatos, desenlace, motivo y descriptores generados por el servidor. Una sesión OpenWA
-# compartida se ve entera (dueño + invitados + lo que no se pudo enrutar) o por sistema (solo sus filas).
+# Sin contenido (opción A+D): metadatos, desenlace, motivo y descriptores generados por el servidor. Una sesión de
+# mensajería se ve entera (todos sus sistemas + lo que no se pudo enrutar) o por sistema (solo sus filas).
 
 _ID_RE = r"^[A-Za-z0-9_.-]{1,64}$"
 
@@ -963,34 +1084,35 @@ def _registro_canal(svc: Servicios):
 
 
 def _sesiones_canal(svc: Servicios) -> dict[str, dict]:
+    """Las sesiones de mensajería con TODOS sus sistemas (el historial de uno deshabilitado no desaparece) y, para
+    Meta, cada sistema como su propia «sesión»."""
     reg = svc.registro
-    grupos: dict[str, list] = {}
-    for s in reg.todos():
-        if s.canal_mensajeria is not None:
-            grupos.setdefault(reg.clave_sesion(s.id), []).append(s)
-    for x in reg.sesiones_openwa():  # un dueño deshabilitado sigue prestando la sesión a sus invitados
-        if reg.invitados(x["id"]):
-            grupos.setdefault(x["id"], [])
     salida: dict[str, dict] = {}
-    for sesion, miembros in sorted(grupos.items()):
-        dueno = reg.obtener(sesion)
-        salida[sesion] = {
-            "id": sesion, "nombre": dueno.nombre if dueno else sesion, "habilitado": dueno is not None,
-            "compartida": bool(reg.invitados(sesion)),
-            "miembros": [{"id": m.id, "nombre": m.nombre, "rol": "dueño" if m.id == sesion else "invitado"}
-                         for m in sorted(miembros, key=lambda m: (m.id != sesion, m.id))]}
-    return salida
+    for ses in reg.sesiones():
+        miembros = [reg.ficha(i) for i in reg.miembros_todos(ses.id)]
+        salida[ses.id] = {"id": ses.id, "nombre": ses.nombre, "habilitado": ses.habilitada, "proveedor": "openwa",
+                          "ruta_heredada": ses.ruta_heredada, "compartida": len(miembros) >= 2,
+                          "miembros": [{"id": m["id"], "nombre": m["nombre"], "habilitado": m["habilitado"]}
+                                       for m in miembros]}
+    for s in reg.todos():
+        if s.canal_mensajeria is not None and s.canal_mensajeria.proveedor == "meta":
+            salida[s.id] = {"id": s.id, "nombre": s.nombre, "habilitado": True, "proveedor": "meta",
+                            "ruta_heredada": None, "compartida": False, "miembros": [{"id": s.id, "nombre": s.nombre, "habilitado": True}]}
+    return dict(sorted(salida.items()))
 
 
 def _alcance(svc: Servicios, sesion: str | None, sistema: str | None) -> tuple[str, str | None, list[str]]:
-    """(sesión, sistema o None, sistemas cuyos avisos entran). Con solo `sistema`, la sesión es la suya."""
+    """(sesión, sistema o None, sistemas cuyos avisos entran). Con solo `sistema`, la sesión es la suya. Una sesión
+    pedida por su ruta heredada (un marcador viejo `#/mensajeria/fiscalst`) es la sesión de esa ruta."""
     if not sesion and not sistema:
         raise ErrorApi(422, "falta_sesion_o_sistema")
-    ses = sesion or svc.registro.clave_sesion(sistema)
+    if sesion:
+        sesion = svc.registro.sesion_por_ruta(sesion) or sesion
+    ses = sesion or svc.registro.clave_sesion(sistema) or sistema
     if sistema:
         return ses, sistema, [sistema]
     info = _sesiones_canal(svc).get(ses)
-    return ses, None, sorted({ses, *(m["id"] for m in info["miembros"])} if info else {ses})
+    return ses, None, sorted({m["id"] for m in info["miembros"]} if info else {ses})
 
 
 def _iso(d: datetime | None) -> str | None:

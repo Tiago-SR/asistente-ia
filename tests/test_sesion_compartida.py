@@ -1,6 +1,6 @@
 # ruff: noqa: F811  (se reutilizan fixtures de test_api.py por importación)
-"""Sesión OpenWA compartida (`whatsapp/openwa-sesion-compartida-plan.md`): `mock-a` es el dueño de la sesión (como
-fiscalst) y `mock-b` un invitado (como patrinal)."""
+"""Sesión de mensajería con dos sistemas (`whatsapp/openwa-sesion-entidad-plan.md`, prueba 29): `mock-a` (prefijo FST,
+como fiscalst) y `mock-b` (PAT, como patrinal) son miembros por igual de la sesión `s1`."""
 
 import hashlib
 import hmac
@@ -13,33 +13,25 @@ import pytest
 from sqlalchemy import delete, update
 
 from asistente.api import canal_flujo
-from asistente.api.admin import _verificar_sesion
 from asistente.api.avisos_flujo import procesar_uno
 from asistente.api.canal_flujo import _clave, enrutar
-from asistente.api.errores import ErrorApi
 from asistente.core.canales.base import Entrante
-from asistente.core.canales.config import CanalOpenWAConfig
 from asistente.core.llm.falso import texto
-from asistente.sistemas.registro import (
-    EntradaRegistro,
-    RegistroSistemas,
-    desde_yaml,
-    secretos_canal,
-)
+from asistente.sistemas.registro import EntradaRegistro, RegistroSistemas, desde_yaml
 from asistente.store.avisos import AvisosSql
 from asistente.store.canal import MensajesCanal, VinculosCanal
-from asistente.store.models import Aviso, CanalVinculo
-from conftest import entorno, entrada_sistema, firmar
+from asistente.store.models import Aviso, CanalVinculo, ContadorUso
+from conftest import entorno, entrada_sistema, firmar, sesion_en_memoria
 from test_api import construir_app, llm, sesiones  # noqa: F401  (fixtures por importación)
 
 WS = "webhook-secret"
-SESION = {"proveedor": "openwa", "base_url": "http://openwa:2785", "session_id": "s1"}
+SESION = "s1"
 CODIGOS = {"mock-a": "FST-AAAA2222", "mock-b": "PAT-BBBB3333"}
 TA = "token-avisos-de-mock-b"
 
 
-def _canal(dueno: str = "mock-a", prefijo: str | None = "PAT", **extra) -> dict:
-    return {"proveedor": "openwa", "sesion_de": dueno, **({"prefijo": prefijo} if prefijo else {}), **extra}
+def _canal(prefijo: str = "PAT", sesion: str = SESION, **extra) -> dict:
+    return {"proveedor": "openwa", "sesion": sesion, "prefijo": prefijo, **extra}
 
 
 def _entrada(sid: str, canal: dict | None, *, habilitado: bool = True, avisos: dict | None = None) -> EntradaRegistro:
@@ -47,75 +39,33 @@ def _entrada(sid: str, canal: dict | None, *, habilitado: bool = True, avisos: d
                                           **({"canal_mensajeria": canal} if canal else {}),
                                           **({"avisos": avisos} if avisos else {})), entorno(sid))
     sec = {**sec, "token_canal": "tc"}
-    if canal and not canal.get("sesion_de"):
-        sec |= {"owa_api_key": "key", "owa_webhook_secret": WS}
     if avisos:
         sec |= {"token_avisos": TA}
     return EntradaRegistro(sid, cfg, sec)
 
 
-def _registro(*entradas: EntradaRegistro) -> RegistroSistemas:
+def _registro(*entradas: EntradaRegistro, sesiones=None) -> RegistroSistemas:
     r = RegistroSistemas()
-    r.aplicar(entradas)
+    r.aplicar(entradas, sesiones if sesiones is not None else [sesion_en_memoria(SESION, webhook_secret=WS)])
     return r
 
 
-# --- configuración y registro ---
+# --- registro ---
 
-def test_config_propia_o_compartida_nunca_ambas():
-    assert CanalOpenWAConfig(**SESION).propia
-    assert not CanalOpenWAConfig(**_canal()).propia
-    for malo in ({**SESION, "sesion_de": "mock-a"}, {"proveedor": "openwa"}, {"proveedor": "openwa", "base_url": "http://x"},
-                 {**_canal(), "prefijo": "pa"}, {**_canal(), "prefijo": "DEMASIADOLARGO"}):
-        with pytest.raises(ValueError):
-            CanalOpenWAConfig(**malo)
-    assert CanalOpenWAConfig(**_canal(prefijo="SGAPAT")).prefijo == "SGAPAT"  # hasta 8 letras
+def test_miembros_y_claves_de_la_sesion():
+    r = _registro(_entrada("mock-a", _canal("FST")), _entrada("mock-b", _canal()))
+    assert r.errores == {} and r.advertencias == {}
+    assert r.clave_sesion("mock-a") == r.clave_sesion("mock-b") == SESION
+    assert [s.id for s in r.miembros(SESION)] == ["mock-a", "mock-b"] and r.miembros_todos(SESION) == ("mock-a", "mock-b")
+    assert r.secreto_sesion(SESION, "owa_webhook_secret") == WS and r.secreto("mock-b", "owa_webhook_secret") is None
 
 
-def test_invitado_sin_secretos_owa():
-    assert secretos_canal({"canal_mensajeria": _canal()}) == ()
-    assert secretos_canal({"canal_mensajeria": SESION}) == ("owa_api_key", "owa_webhook_secret")
-
-
-def test_registro_invitado_valido():
-    r = _registro(_entrada("mock-a", {**SESION, "prefijo": "FST"}), _entrada("mock-b", _canal()))
-    assert r.invitados("mock-a") == ("mock-b",) and r.errores == {}
-    assert r.clave_sesion("mock-b") == "mock-a" and r.clave_sesion("mock-a") == "mock-a"
-    assert [s.id for s in r.miembros("mock-a")] == ["mock-a", "mock-b"]
-    assert r.secreto_sesion("mock-a", "owa_webhook_secret") == WS and r.secreto("mock-b", "owa_webhook_secret") is None
-
-
-def test_dueno_deshabilitado_sigue_prestando_la_sesion():
-    r = _registro(_entrada("mock-a", {**SESION, "prefijo": "FST"}, habilitado=False), _entrada("mock-b", _canal()))
-    assert r.obtener("mock-a") is None and r.sesion_owa("mock-a") is not None
-    assert r.invitados("mock-a") == ("mock-b",) and [s.id for s in r.miembros("mock-a")] == ["mock-b"]
-    assert r.secreto_sesion("mock-a", "owa_api_key") == "key"
-    assert r.sesiones_openwa() == [{"id": "mock-a", "prefijo": "FST", "habilitado": False}]
-
-
-@pytest.mark.parametrize("dueno,invitado,motivo", [
-    ({**SESION, "prefijo": "FST"}, _canal(dueno="no-existe"), "no existe"),
-    (SESION, _canal(), "no tiene prefijo"),
-    ({**SESION, "prefijo": "FST"}, _canal(prefijo=None), "falta canal_mensajeria.prefijo"),
-    ({**SESION, "prefijo": "FST"}, _canal(prefijo="FST"), "repetido"),
-    (None, _canal(), "no existe"),  # el dueño no tiene canal
-])
-def test_invitado_invalido_se_descarta_y_el_dueno_no(dueno, invitado, motivo):
-    r = _registro(_entrada("mock-a", dueno), _entrada("mock-b", invitado))
-    assert r.obtener("mock-a") is not None and r.obtener("mock-b") is None
-    assert motivo in r.errores["mock-b"] and "mock-a" not in r.errores and r.invitados("mock-a") == ()
-
-
-def test_dos_invitados_con_el_mismo_prefijo_se_descartan_ambos():
-    r = _registro(_entrada("mock-a", {**SESION, "prefijo": "FST"}), _entrada("mock-b", _canal()),
-                  _entrada("mock-c", _canal()))
-    assert r.obtener("mock-a") is not None and r.obtener("mock-b") is None and r.obtener("mock-c") is None
-
-
-def test_un_invitado_no_puede_ser_dueno_de_otro():
-    r = _registro(_entrada("mock-a", {**SESION, "prefijo": "FST"}), _entrada("mock-b", _canal()),
-                  _entrada("mock-c", _canal(dueno="mock-b", prefijo="CCC")))
-    assert r.obtener("mock-c") is None and r.invitados("mock-a") == ("mock-b",)
+def test_miembro_deshabilitado_sigue_contando_pero_no_recibe():
+    r = _registro(_entrada("mock-a", _canal("FST"), habilitado=False), _entrada("mock-b", _canal()))
+    assert r.obtener("mock-a") is None and r.clave_sesion("mock-a") == SESION
+    assert [s.id for s in r.miembros(SESION)] == ["mock-b"] and r.miembros_todos(SESION) == ("mock-a", "mock-b")
+    assert r.ficha("mock-a") == {"id": "mock-a", "nombre": "MOCK-A", "prefijo": "FST", "habilitado": False,
+                                 "retencion_dias": 30}
 
 
 # --- flujo ---
@@ -142,15 +92,16 @@ class Mundo:
         self.vinculados: dict[tuple[str, str], str] = {}
         self.usuario = "u" + uuid.uuid4().hex[:10]  # propio: los cupos diarios de los usuarios fijos se comparten
 
-    def registrar(self, *, dueno_habilitado=True, invitado: dict | None = None, avisos=False, dueno_canal=None):
+    def registrar(self, *, a_habilitado=True, b_canal: dict | None = None, avisos=False, a_avisos=None, b_avisos=None,
+                  sesion=None):
         av = {"habilitado": True, "pausa_min_s": 0, "pausa_max_s": 0} if avisos else None
         self.svc.registro.aplicar([
-            _entrada("mock-a", dueno_canal if dueno_canal is not None else {**SESION, "prefijo": "FST"},
-                     habilitado=dueno_habilitado, avisos=av),
-            _entrada("mock-b", invitado if invitado is not None else _canal(), avisos=av)])
+            _entrada("mock-a", _canal("FST"), habilitado=a_habilitado, avisos=a_avisos or av),
+            _entrada("mock-b", b_canal if b_canal is not None else _canal(), avisos=b_avisos or av)],
+            [sesion or sesion_en_memoria(SESION, webhook_secret=WS)])
 
     async def msg(self, t: str, contacto: str) -> None:
-        await enrutar(self.svc, "mock-a", self.salida,
+        await enrutar(self.svc, SESION, self.salida,
                       Entrante(id="w" + uuid.uuid4().hex, contacto=contacto, tipo="texto", texto=t))
 
     def rutas(self, sistema: str) -> list[str]:
@@ -168,6 +119,9 @@ async def mundo(construir_app, sesiones, monkeypatch, llm):
         svc.canal_vinculos, svc.canal_mensajes, svc.avisos = VinculosCanal(sesiones), MensajesCanal(sesiones), AvisosSql(sesiones)
         async with sesiones.begin() as s:  # lo pendiente de otros tests no es de este mundo
             await s.execute(delete(Aviso))
+            # Ni los cupos globales de la sesión (vincular: 30 por minuto, compartidos por todos los tests).
+            await s.execute(delete(ContadorUso).where(ContadorUso.sistema_id == SESION,
+                                                      ContadorUso.usuario_ref.like("%\x1f*")))
         m = Mundo(api, svc, llm, sesiones)
 
         def sistema(req: httpx.Request) -> httpx.Response:
@@ -256,13 +210,13 @@ async def test_dos_sistemas_nombre_cambiar_y_activo(mundo):
     assert fila.elegido_en is not None
 
 
-async def test_dueno_deshabilitado_no_corta_al_invitado(mundo):
+async def test_un_miembro_deshabilitado_no_corta_al_otro(mundo):
     wa, solo_a = _numero(), _numero()
     await mundo.msg("VINCULAR FST-AAAA2222", wa)
     await mundo.msg("VINCULAR FST-AAAA2222", solo_a)
     await mundo.msg("VINCULAR PAT-BBBB3333", wa)
     await mundo.msg("cambiar fst", wa)
-    mundo.registrar(dueno_habilitado=False)
+    mundo.registrar(a_habilitado=False)
     mundo.salida.enviados.clear()
     mundo.llamadas.clear()
     mundo.llm.usar(texto("Desde B"))
@@ -275,7 +229,7 @@ async def test_dueno_deshabilitado_no_corta_al_invitado(mundo):
     assert mundo.salida.enviados == [] and mundo.llamadas == []
 
 
-def test_clave_del_invitado_es_la_de_la_sesion(mundo):
+def test_clave_de_confirmacion_es_la_de_la_sesion(mundo):
     assert _clave(mundo.svc, "mock-b") == WS == _clave(mundo.svc, "mock-a")
 
 
@@ -303,29 +257,30 @@ def despachos(mundo, monkeypatch):
     return vistos
 
 
-async def test_webhook_con_invitados_enruta_y_el_invitado_no_tiene_webhook(mundo, despachos):
+async def test_webhook_de_la_sesion_siempre_enruta(mundo, despachos):
     cuerpo, firma = _webhook(_numero())
-    assert (await mundo.api.post("/canal/mock-a/webhook", content=cuerpo, headers=firma)).status_code == 200
-    assert (await mundo.api.post("/canal/mock-a/webhook", content=cuerpo, headers=firma)).status_code == 200  # reenvío
-    assert (await mundo.api.post("/canal/mock-b/webhook", content=cuerpo, headers=firma)).status_code == 403
-    assert despachos == [("enrutar", "mock-a")]
+    assert (await mundo.api.post(f"/canal/sesion/{SESION}/webhook", content=cuerpo, headers=firma)).status_code == 200
+    assert (await mundo.api.post(f"/canal/sesion/{SESION}/webhook", content=cuerpo, headers=firma)).status_code == 200
+    for ruta in ("/canal/mock-a/webhook", "/canal/mock-b/webhook", f"/canal/{SESION}/webhook"):  # sin ruta heredada
+        assert (await mundo.api.post(ruta, content=cuerpo, headers=firma)).status_code == 403
+    assert despachos == [("enrutar", SESION)]  # el reenvío no se procesa
 
 
-async def test_webhook_sin_invitados_es_el_flujo_de_siempre(mundo, despachos):
-    mundo.registrar(invitado={})  # mock-b sin canal
+async def test_webhook_con_un_solo_miembro_tambien_enruta(mundo, despachos):
+    mundo.registrar(b_canal={})  # mock-b sin canal
     cuerpo, firma = _webhook(_numero())
-    assert (await mundo.api.post("/canal/mock-a/webhook", content=cuerpo, headers=firma)).status_code == 200
-    assert despachos == [("procesar", "mock-a")]
+    assert (await mundo.api.post(f"/canal/sesion/{SESION}/webhook", content=cuerpo, headers=firma)).status_code == 200
+    assert despachos == [("enrutar", SESION)]
 
 
-async def test_webhook_dueno_deshabilitado(mundo, despachos):
-    mundo.registrar(dueno_habilitado=False)
+async def test_webhook_sin_miembros_habilitados_403(mundo, despachos):
+    mundo.registrar(a_habilitado=False)
     cuerpo, firma = _webhook(_numero())
-    assert (await mundo.api.post("/canal/mock-a/webhook", content=cuerpo, headers=firma)).status_code == 200
-    mundo.registrar(dueno_habilitado=False, invitado={})  # sin invitados: deshabilitado es 403, como siempre
+    assert (await mundo.api.post(f"/canal/sesion/{SESION}/webhook", content=cuerpo, headers=firma)).status_code == 200
+    mundo.registrar(a_habilitado=False, b_canal={})
     cuerpo, firma = _webhook(_numero())
-    assert (await mundo.api.post("/canal/mock-a/webhook", content=cuerpo, headers=firma)).status_code == 403
-    assert despachos == [("enrutar", "mock-a")]
+    assert (await mundo.api.post(f"/canal/sesion/{SESION}/webhook", content=cuerpo, headers=firma)).status_code == 403
+    assert despachos == [("enrutar", SESION)]
 
 
 # --- avisos ---
@@ -347,7 +302,7 @@ async def _estado(mundo, sid, c) -> Aviso:
     return await mundo.svc.avisos.obtener(sid, c["id_evento"])
 
 
-async def test_aviso_del_invitado_sale_por_la_sesion_y_lo_activa(mundo):
+async def test_aviso_de_un_miembro_sale_por_la_sesion_y_lo_activa(mundo):
     mundo.registrar(avisos=True)
     wa = _numero()
     await mundo.msg("VINCULAR PAT-BBBB3333", wa)
@@ -391,24 +346,18 @@ async def test_espaciado_y_tope_por_numero_son_de_la_sesion(mundo, monkeypatch):
     await _aviso(mundo, "mock-a", wa)
     assert await _correr(mundo) is True
     # B con pausa de 60 s: el envío de A cuenta para el espaciado del número.
-    mundo.svc.registro.aplicar([
-        _entrada("mock-a", {**SESION, "prefijo": "FST"}, avisos={"habilitado": True, "pausa_min_s": 0, "pausa_max_s": 0}),
-        _entrada("mock-b", _canal(), avisos={"habilitado": True, "pausa_min_s": 60, "pausa_max_s": 60})])
+    mundo.registrar(avisos=True, b_avisos={"habilitado": True, "pausa_min_s": 60, "pausa_max_s": 60})
     c = await _aviso(mundo, "mock-b", wa)
     assert await _correr(mundo) is False and (await _estado(mundo, "mock-b", c)).estado == "pendiente"
     # Sin pausa pero con tope 1 por número: el de A ya lo consumió.
-    mundo.svc.registro.aplicar([
-        _entrada("mock-a", {**SESION, "prefijo": "FST"}, avisos={"habilitado": True, "pausa_min_s": 0, "pausa_max_s": 0}),
-        _entrada("mock-b", _canal(), avisos={"habilitado": True, "pausa_min_s": 0, "pausa_max_s": 0,
-                                             "tope_diario_numero": 1})])
+    mundo.registrar(avisos=True, b_avisos={"habilitado": True, "pausa_min_s": 0, "pausa_max_s": 0,
+                                           "tope_diario_numero": 1})
     assert await _correr(mundo) is False and (await _estado(mundo, "mock-b", c)).estado == "pendiente"
     assert len(mundo.salida.enviados) == 1
 
 
 async def test_tope_de_la_sesion(mundo):
-    av = {"habilitado": True, "pausa_min_s": 0, "pausa_max_s": 0}
-    mundo.svc.registro.aplicar([_entrada("mock-a", {**SESION, "prefijo": "FST", "tope_avisos_sesion": 1}, avisos=av),
-                                _entrada("mock-b", _canal(), avisos=av)])
+    mundo.registrar(avisos=True, sesion=sesion_en_memoria(SESION, webhook_secret=WS, tope=1))
     a, b = _numero(), _numero()
     await mundo.msg("VINCULAR FST-AAAA2222", a)
     await mundo.msg("VINCULAR PAT-BBBB3333", b)
@@ -416,40 +365,3 @@ async def test_tope_de_la_sesion(mundo):
     assert await _correr(mundo) is True
     c = await _aviso(mundo, "mock-b", b)  # otro número y otro sistema, pero la sesión ya envió 1 en 24 h
     assert await _correr(mundo) is False and (await _estado(mundo, "mock-b", c)).estado == "pendiente"
-
-
-# --- panel: validación al guardar ---
-
-def test_validacion_al_guardar(mundo):
-    svc = mundo.svc
-    _verificar_sesion("mock-b", {"canal_mensajeria": _canal()}, svc)  # válido
-    _verificar_sesion("mock-a", {"canal_mensajeria": {**SESION, "prefijo": "FST"}}, svc)
-    casos = [
-        ("mock-b", _canal(dueno="no-existe"), 422, "sesion_inexistente"),
-        ("mock-b", _canal(dueno="mock-b"), 422, "sesion_inexistente"),
-        ("mock-b", _canal(prefijo=None), 422, "prefijo_obligatorio"),
-        ("mock-b", _canal(prefijo="FST"), 409, "prefijo_repetido"),
-        ("nuevo", _canal(prefijo="PAT"), 409, "prefijo_repetido"),
-        ("mock-a", None, 409, "sesion_con_invitados"),
-        ("mock-a", SESION, 409, "sesion_con_invitados"),
-        ("mock-a", {**SESION, "prefijo": "PAT"}, 409, "prefijo_repetido"),
-    ]
-    for sid, canal, estado, codigo in casos:
-        with pytest.raises(ErrorApi) as e:
-            _verificar_sesion(sid, {"canal_mensajeria": canal} if canal else {}, svc)
-        assert (e.value.status, e.value.codigo) == (estado, codigo), (sid, canal)
-
-
-async def test_vista_del_panel_lista_sesiones_e_invitados(mundo, monkeypatch):
-    from asistente.api import admin
-    leido = {"id": "mock-a", "version": 1, "config": {}, "secretos": {}, "tool_estado": {}}
-
-    async def leer(_s, _sid):
-        return dict(leido)
-
-    monkeypatch.setattr(admin.escritura, "leer", leer)
-    mundo.svc.sesiones = mundo.sesiones
-    vista = await admin.sistema("mock-a", mundo.svc)
-    assert vista["invitados"] == ["mock-b"] and vista["sesiones_openwa"] == []
-    vista = await admin.sistema("mock-b", mundo.svc)
-    assert vista["sesiones_openwa"] == [{"id": "mock-a", "prefijo": "FST", "habilitado": True}]

@@ -54,6 +54,14 @@ async def purgar_todos(
                 await canal_eventos.purgar(sistema.id, sistema.retencion_dias)
         except Exception:
             log.exception("purga de %s fallida", sistema.id)
+    if canal_eventos is not None:  # lo de cada sesión sin sistema: la menor retención de sus miembros (todos)
+        for ses in registro.sesiones():
+            dias = [registro.ficha(i)["retencion_dias"] for i in registro.miembros_todos(ses.id)]
+            if dias:  # sin miembros, el tope global de `purgar_viejos`
+                try:
+                    await canal_eventos.purgar_sesion(ses.id, min(dias))
+                except Exception:
+                    log.exception("purga del registro de la sesión %s fallida", ses.id)
     if acciones is not None:  # no es de ningún sistema: fuera del bucle
         try:
             if n := await acciones.cerrar_interrumpidas():

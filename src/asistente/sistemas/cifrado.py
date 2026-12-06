@@ -3,6 +3,10 @@
 `ASISTENTE_CLAVES_MAESTRAS="k2:<base64>,k1:<base64>"`: la primera cifra, todas descifran, así una rotación es
 añadir la nueva al principio, re-cifrar (`rotar-clave`) y retirar la vieja. Cada secreto guarda el `kid` con el que
 se cifró. El AAD es `sistema_id:campo`: copiar el texto cifrado a otra fila no se puede descifrar.
+Los secretos de una sesión de mensajería (`canal_sesion_secreto`) usan el ámbito `sesion:<sesion_id>` en lugar del
+id del sistema (AAD `sesion:<sesion_id>:<campo>`, `cifrar_sesion`/`descifrar_sesion`). Un id de sistema no lleva «:»,
+así que un texto cifrado no puede pasar de `sistema_secreto` a `canal_sesion_secreto` ni al revés aunque coincidieran
+id y campo.
 Si se pierde la clave no hay recuperación: hay que re-emitir los secretos con cada cliente.
 """
 
@@ -110,6 +114,12 @@ class Cifrador:
         except (InvalidTag, UnicodeDecodeError, ValueError) as e:
             raise DescifradoFallido(f"no se pudo descifrar {campo!r} de {sistema_id!r}") from e
 
+    def cifrar_sesion(self, sesion_id: str, campo: str, valor: str) -> Cifrado:
+        return self.cifrar(ambito_sesion(sesion_id), campo, valor)
+
+    def descifrar_sesion(self, sesion_id: str, campo: str, c: Cifrado) -> str:
+        return self.descifrar(ambito_sesion(sesion_id), campo, c)
+
     def necesita_rotar(self, c: Cifrado) -> bool:
         return c.kid != self._kid_activo
 
@@ -118,6 +128,11 @@ class Cifrador:
         if not self.necesita_rotar(c):
             return c
         return self.cifrar(sistema_id, campo, self.descifrar(sistema_id, campo, c))
+
+
+def ambito_sesion(sesion_id: str) -> str:
+    """El «sistema_id» del AAD de un secreto de sesión."""
+    return f"sesion:{sesion_id}"
 
 
 def generar_clave() -> str:

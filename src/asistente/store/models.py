@@ -22,6 +22,7 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
     func,
+    text,
 )
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
@@ -306,11 +307,60 @@ class MemoriaUsuario(Base):
     ultimo_uso: Mapped[datetime] = mapped_column(_ahora(), server_default=func.now())
 
 
+class CanalSesion(Base):
+    """Sesión de mensajería (hoy solo OpenWA) a la que se unen los sistemas, cada uno con su prefijo
+    (`whatsapp/openwa-sesion-entidad-plan.md`). `config` = `SesionOpenWAConfig`; los secretos `owa_*` van cifrados
+    en `CanalSesionSecreto`. El id es inmutable y no puede coincidir con el de un sistema."""
+
+    __tablename__ = "canal_sesion"
+    __table_args__ = (CheckConstraint("proveedor = 'openwa'", name="ck_canal_sesion_proveedor"),)
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    nombre: Mapped[str] = mapped_column(String(200))
+    proveedor: Mapped[str] = mapped_column(String(16))
+    habilitada: Mapped[bool] = mapped_column(Boolean, server_default="true")
+    config: Mapped[dict] = mapped_column(JSONB)
+    # `/canal/<ruta_heredada>/webhook` también llega aquí (la sesión migrada de fiscalst). Solo la escribe la migración.
+    ruta_heredada: Mapped[str | None] = mapped_column(String(64), unique=True)
+    version: Mapped[int] = mapped_column(Integer, server_default="1")
+    actualizado_en: Mapped[datetime] = mapped_column(_ahora(), server_default=func.now())
+    actualizado_por: Mapped[str | None] = mapped_column(String(200))
+
+
+class CanalSesionSecreto(Base):
+    """Un secreto cifrado de una sesión (AES-256-GCM, AAD `sesion:<sesion_id>:<campo>`), como `SistemaSecreto`."""
+
+    __tablename__ = "canal_sesion_secreto"
+
+    sesion_id: Mapped[str] = mapped_column(ForeignKey("canal_sesion.id", ondelete="CASCADE"), primary_key=True)
+    campo: Mapped[str] = mapped_column(String(64), primary_key=True)  # owa_api_key | owa_webhook_secret
+    kid: Mapped[str] = mapped_column(String(32))
+    nonce: Mapped[bytes] = mapped_column(LargeBinary)
+    cifrado: Mapped[bytes] = mapped_column(LargeBinary)
+    huella: Mapped[str] = mapped_column(String(8))
+    actualizado_en: Mapped[datetime] = mapped_column(_ahora(), server_default=func.now())
+    actualizado_por: Mapped[str | None] = mapped_column(String(200))
+
+
 class SistemaRegistro(Base):
     """Fuente de verdad del registro de sistemas (empresa = sistema). `config` es todo lo no secreto y se valida
-    con el modelo `Sistema` al cargarlo; los secretos van cifrados en `SistemaSecreto`."""
+    con el modelo `Sistema` al cargarlo; los secretos van cifrados en `SistemaSecreto`.
+
+    La membresía en una sesión de mensajería (`canal_sesion_id`, `canal_prefijo`) tiene columnas propias: la BD
+    garantiza que la sesión existe, que no se borra con miembros, que todo sistema OpenWA tiene sesión y prefijo y que
+    el prefijo no se repite entre sistemas."""
 
     __tablename__ = "sistema"
+    __table_args__ = (
+        CheckConstraint("canal_prefijo ~ '^[A-Z]{2,8}$'", name="ck_sistema_canal_prefijo"),
+        CheckConstraint("(canal_sesion_id IS NULL) = (canal_prefijo IS NULL)", name="ck_sistema_canal_ambos"),
+        CheckConstraint("(canal_sesion_id IS NOT NULL) = "
+                        "coalesce(config->'canal_mensajeria'->>'proveedor' = 'openwa', false)",
+                        name="ck_sistema_canal_openwa"),
+        Index("ux_sistema_canal_prefijo", "canal_prefijo", unique=True,
+              postgresql_where=text("canal_prefijo IS NOT NULL")),
+        Index("ix_sistema_canal_sesion", "canal_sesion_id"),
+    )
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True)  # = `iss` de los tokens
     nombre: Mapped[str] = mapped_column(String(200))
@@ -319,6 +369,9 @@ class SistemaRegistro(Base):
     version: Mapped[int] = mapped_column(Integer, server_default="1")  # concurrencia optimista
     actualizado_en: Mapped[datetime] = mapped_column(_ahora(), server_default=func.now())
     actualizado_por: Mapped[str | None] = mapped_column(String(200))
+    canal_sesion_id: Mapped[str | None] = mapped_column(
+        ForeignKey("canal_sesion.id", ondelete="RESTRICT", name="fk_sistema_canal_sesion"))
+    canal_prefijo: Mapped[str | None] = mapped_column(String(8))
 
 
 class SistemaSecreto(Base):

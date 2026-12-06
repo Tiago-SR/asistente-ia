@@ -50,15 +50,19 @@ por el modelo. Contrato completo: `contrato/AVISOS.md` (avisos) y `contrato/CANA
       dos tokens (§4).
 13. **El número de WhatsApp es compartido.** Las instancias de SGAgro y fiscalST van a usar el mismo número del
     asistente. Consecuencias para SGAgro:
-    - **El prefijo del código es obligatorio y único por instancia.** El asistente decide a qué instancia llamar
-      según el prefijo de `VINCULAR PAT-…`. Un código sin prefijo, o con el de otra instancia, no llega a la tuya.
+    - **El prefijo del código es obligatorio y único por instancia** (2 a 8 letras mayúsculas). El asistente decide a qué
+      instancia llamar según el prefijo de `VINCULAR PAT-…`. Un código sin prefijo, o con el de otra instancia, no llega
+      a la tuya (salvo que la instancia sea la única de la sesión).
     - Si un mismo número está vinculado a varias instancias, el usuario elige con cuál habla escribiendo
       `CAMBIAR <PREFIJO>`. Las respuestas, y también los avisos, salen con `*[Nombre del sistema]*` delante.
     - Cuando tu aviso sale, tu instancia pasa a ser la activa para ese número, así que la respuesta te llega a vos.
       Si el usuario está conversando con otro sistema (actividad en los últimos 15 min), el aviso espera.
     - El espaciado y los topes diarios se cuentan sobre todo el número, no solo tu instancia: un aviso puede quedar
       más tiempo `pendiente`.
-    - Deshabilitar fiscalST no corta a las instancias de SGAgro: solo una caída de la sesión de OpenWA afecta a todos.
+    - El número es una **sesión** del asistente y fiscalST y las instancias de SGAgro son miembros por igual (ninguno es
+      «dueño»). Deshabilitar fiscalST no corta a las instancias de SGAgro; solo deshabilitar o perder la sesión de OpenWA
+      afecta a todos. Con la sesión deshabilitada tus avisos no fallan: quedan `pendiente` y el asistente los reintenta
+      cada 15 min hasta que vuelve (o vencen por `caducidad_h`).
 11. **Nombres de variables de entorno.** Los documentos generales del contrato (`CANAL_WHATSAPP.md`, `AVISOS.md`)
     sugieren `STMGIS_CANAL_TOKEN` y `STMGIS_AVISOS_TOKEN` porque se escribieron con STMGIS, el primer sistema que se
     integró. **No es un requisito**: el asistente nunca lee el `.env` de SGAgro. En esta guía se usan nombres
@@ -291,7 +295,7 @@ Los nombres son sugeridos (ver §0, punto 11); usá los que encajen en tu `.env`
 |---|---|---|
 | `ASISTENTE_URL` | URL pública del asistente, sin `/` final (la da el operador) | Base de los endpoints de avisos. |
 | `ASISTENTE_SISTEMA_ID` | id de la instancia: `patrinal`, `atipay`, … (lo da el operador) | `{sistema_id}` en la ruta (= `iss` de tus JWT). |
-| `ASISTENTE_CANAL_PREFIJO` | prefijo de la instancia: `PAT`, `ATI`, … (lo da el operador; 2–5 letras mayúsculas) | Va delante de cada código de vinculación. Debe coincidir con el que tiene cargado el asistente. |
+| `ASISTENTE_CANAL_PREFIJO` | prefijo de la instancia: `PAT`, `ATI`, … (lo da el operador; 2–8 letras mayúsculas) | Va delante de cada código de vinculación. Debe coincidir con el que tiene cargado el asistente. |
 | `ASISTENTE_CANAL_TOKEN` | `openssl rand -hex 32` | Lo que el asistente manda a `/asistente/canal/vincular` y `/token`. SGAgro lo **valida**. |
 | `ASISTENTE_CANAL_TOKEN_ANTERIOR` | opcional | Solo durante una rotación (aceptar actual y anterior). |
 | `ASISTENTE_AVISOS_TOKEN` | `openssl rand -hex 32`, **distinto** del de canal | Lo que SGAgro **envía** como Bearer en los avisos. |
@@ -307,7 +311,9 @@ el mismo chat o correo que este documento.
 
 En el panel, en el sistema de la instancia (p. ej. `patrinal`):
 
-- **Canal de mensajería:** proveedor `openwa`, con el secreto `token_canal` = el mismo valor que `ASISTENTE_CANAL_TOKEN`.
+- **Canal de mensajería:** proveedor `openwa`, **sesión** = la sesión de WhatsApp compartida (se elige en la lista; los
+  secretos de OpenWA son de la sesión, no de la instancia), **prefijo** = `ASISTENTE_CANAL_PREFIJO`, y el secreto
+  `token_canal` = el mismo valor que `ASISTENTE_CANAL_TOKEN`.
 - **Funciones → Avisos:** encendido.
 - **Secretos → `token_avisos`:** el mismo valor que `ASISTENTE_AVISOS_TOKEN` (y `token_avisos_anterior` al rotar).
 - Si se necesitan otros `tipo` además de `refacturacion_pendiente` / `refacturacion_resultado`, agregarlos a la lista.

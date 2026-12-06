@@ -10,7 +10,7 @@ el operador en el asistente; lo que cambia para el sistema está en §10.
 
 Un usuario del sistema chatea con el asistente por WhatsApp. El asistente sólo ve un número (`wa_id`); **el sistema
 decide quién es ese número**. El asistente nunca fabrica identidades ni tokens: pide un token por mensaje al sistema,
-y el sistema responde sólo si el número fue vinculado por su dueño desde su sesión web.
+y el sistema responde sólo si el número fue vinculado por el propio usuario desde su sesión web.
 
 Resultado: un asistente comprometido sólo puede obtener tokens de lectura para números que sus dueños vincularon, y
 la revocación es local al sistema.
@@ -77,10 +77,10 @@ Genera un código de **un solo uso** para el usuario autenticado. Respuesta:
 
 - Formato: `<PREFIJO>-<8 caracteres>` en base32 sin caracteres ambiguos (sin `0 O 1 I L`). El **prefijo** identifica
   al sistema (p. ej. `FST`, `SGAPAT`): de 2 a 8 letras mayúsculas, lo asigna el operador y debe coincidir con
-  `canal_mensajeria.prefijo` en el asistente. Es **obligatorio** cuando el sistema comparte el número de WhatsApp con
-  otros (sesión OpenWA compartida, §10.3): el asistente envía el código **solo** al sistema de ese prefijo, y un código
-  sin prefijo o con uno desconocido no llega a ningún sistema. Con un número propio, el asistente ya sabe el sistema por
-  la ruta del webhook y el prefijo no se usa para enrutar (conviene emitirlo igual).
+  `canal_mensajeria.prefijo` en el asistente. Es **obligatorio con OpenWA y único entre los sistemas** del asistente:
+  todos los sistemas OpenWA llegan por una sesión (§10.3) y el asistente envía el código **solo** al sistema de ese
+  prefijo. Un código sin prefijo o con uno desconocido va al único sistema de la sesión si hay uno solo; si la sesión
+  tiene varios, no llega a ninguno (silencio). Emite siempre el prefijo.
 - Vida: 10 minutos. Un código vigente por usuario: pedir otro invalida el anterior.
 - Guárdalo **hasheado**, nunca en claro. Permiso: sólo si el usuario puede usar el asistente (mismo criterio que
   `GET /asistente/token`; si no, `403`).
@@ -260,17 +260,21 @@ saber el sistema:
 5. **Aviso de riesgo con OpenWA:** al ser no oficial, WhatsApp puede bloquear el número. Si pasa, el canal queda sin
    servicio hasta que el operador lo restablezca; los vínculos siguen vigentes.
 
-### 10.3 Número de WhatsApp compartido (sesión OpenWA de otro sistema)
+### 10.3 Número de WhatsApp compartido (sesión de OpenWA)
 
-El operador puede hacer que un sistema use la sesión de OpenWA (el número) de otro, su **dueño**. Para el sistema no
-cambia ningún endpoint; cambia lo que ve el usuario:
+En el asistente, el número de WhatsApp es una **sesión de mensajería** propia, que no pertenece a ningún sistema. Todos
+los sistemas OpenWA se unen a una sesión **en pie de igualdad**: no hay «dueño» ni «invitados», y una sesión puede tener
+un solo sistema o varios. Para el sistema no cambia ningún endpoint; cambia lo que ve el usuario:
 
-- **Prefijo obligatorio y único** en el código de vinculación (§3.1). Un `VINCULAR` sin prefijo conocido no llega a
-  ningún sistema.
+- **Prefijo obligatorio y único** (2 a 8 letras mayúsculas) en el código de vinculación (§3.1). Un `VINCULAR` sin prefijo
+  conocido solo llega al sistema si es el único de la sesión; con varios, no llega a ninguno.
 - Un número puede estar vinculado a **varios** sistemas de la misma sesión. Habla con el **sistema activo**: el último
   que vinculó, que eligió con `CAMBIAR <PREFIJO>` o que le envió un aviso. `CAMBIAR` sin argumento lista los sistemas
   de ese número.
 - Con dos o más sistemas en el número, cada mensaje sale con `*[Nombre del sistema]*` delante.
 - Un `404` de `/token` desactiva solo el vínculo con ese sistema; el número sigue con los demás.
-- Deshabilitar al dueño no corta a los demás sistemas de la sesión; perder la sesión de OpenWA sí.
+- Deshabilitar **un sistema** no corta a los demás de la sesión. Deshabilitar la **sesión** (o perderla en OpenWA) corta a
+  todos: el asistente responde `403` al webhook, y OpenWA descarta cada evento tras 3 intentos (~15 s), así que los
+  mensajes entrantes de ese lapso **se pierden** (no se reenvían al rehabilitar). Los avisos no se pierden: quedan
+  `pendiente` y se reintentan cada 15 min hasta que la sesión vuelve o vence su `caducidad_h`.
 - El sistema nunca se entera de en qué otros sistemas está un número.
