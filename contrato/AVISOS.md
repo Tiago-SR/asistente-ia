@@ -167,7 +167,7 @@ trataría como nuevo: no lo hagas.
 
 ## 7. Cómo implementarlo (pasos para el sistema)
 
-1. Pide al operador que habilite `avisos` en tu sistema, el `token_avisos` y, si hace falta, ampliar `tipos`.
+1. Pide al operador que habilite `avisos` en tu sistema, el `token_avisos` y, si hace falta, ampliar `tipos` (panel → sistema → Funciones y adjuntos → «Tipos de aviso permitidos», que aparece al habilitar los avisos).
 2. Guarda tus avisos en una tabla propia (outbox) en la misma transacción que el hecho de negocio, con un `id_evento`
    estable por hecho y destinatario.
 3. Un proceso tuyo envía lo pendiente con `POST` y reintenta con el **mismo** `id_evento` ante timeout, `5xx` o `429`.

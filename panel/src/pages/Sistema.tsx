@@ -240,7 +240,12 @@ export function Sistema({ id, yo, ir }: { id: string; yo: Yo; ir: (r: string) =>
     // un número vacío en los límites de adjuntos significa «techo global»
     const adj = { ...(config.adjuntos as Record<string, unknown> | undefined) }
     for (const k of ['max_archivos', 'max_kb']) if (adj[k] === '') adj[k] = null
-    const cfg = config.adjuntos ? { ...config, adjuntos: adj } : config
+    let cfg: Config = config.adjuntos ? { ...config, adjuntos: adj } : config
+    // las líneas en blanco de «Tipos de aviso» se dejan mientras se escribe (si no, no se podría pasar a la línea siguiente) y se descartan acá
+    if (Array.isArray((cfg.avisos as { tipos?: unknown } | undefined)?.tipos)) {
+      const av = cfg.avisos as { tipos: string[] }
+      cfg = { ...cfg, avisos: { ...av, tipos: av.tipos.filter(Boolean) } }
+    }
     void escribir(async () => {
       try {
         return await api('PUT', `/sistemas/${id}`, { version: vista.version, config: cfg, secretos, ...(confirmar ? { confirmar } : {}) })
@@ -369,6 +374,17 @@ export function Sistema({ id, yo, ir }: { id: string; yo: Yo; ir: (r: string) =>
             {interruptor('consultas_recientes', 'Consultas recientes')}
             {interruptor('exportar_excel', 'Exportar a Excel')}
             {interruptor('avisos.habilitado', 'Avisos del sistema por WhatsApp (solo OpenWA; requiere el token de avisos en Secretos)')}
+            {Boolean(leer(config, 'avisos.habilitado')) && (
+              <div className="grid gap-2 pl-12">
+                <Label htmlFor="tipos-aviso">Tipos de aviso permitidos, uno por línea</Label>
+                <Textarea id="tipos-aviso" disabled={!puede} className="font-mono" rows={Math.min(8, Math.max(3, ((leer(config, 'avisos.tipos') as string[] | undefined) ?? []).length))}
+                  value={((leer(config, 'avisos.tipos') as string[] | undefined) ?? ['refacturacion_pendiente', 'refacturacion_resultado']).join('\n')}
+                  onChange={(e) => setConfig(poner(config, 'avisos.tipos', e.target.value.split('\n').map((x) => x.trim())))} />
+                <p className="text-xs text-muted-foreground">
+                  El sistema solo puede enviar avisos de estos tipos (minúsculas, dígitos y «_», máximo 20); cualquier otro se rechaza con 422.
+                </p>
+              </div>
+            )}
             {interruptor('adjuntos.habilitado', 'Adjuntar imágenes (además requiere un modelo con visión)')}
             {interruptor('leer_imagenes', 'Leer imágenes de cualquier tema y conservar su texto en la conversación (el texto leído, no la imagen, queda guardado y se envía al proveedor del modelo)')}
             <div className="grid gap-4 sm:grid-cols-2">
