@@ -115,8 +115,13 @@ class VinculosCanal:
             return list((await s.execute(select(CanalVinculo).where(CanalVinculo.sistema_id == sistema_id)
                                          .order_by(CanalVinculo.ultimo_uso.desc()))).scalars())
 
-    async def desactivar(self, sistema_id: str, contacto: str) -> None:
-        await self._poner(sistema_id, contacto, activo=False)
+    async def desactivar(self, sistema_id: str, contacto: str) -> bool:
+        """True solo si estaba activo: de dos mensajes a la vez, uno solo se entera de que lo desactivó."""
+        async with self._sesiones.begin() as s:
+            res = await s.execute(update(CanalVinculo).where(
+                CanalVinculo.sistema_id == sistema_id, CanalVinculo.contacto == contacto,
+                CanalVinculo.activo.is_(True)).values(activo=False))
+            return res.rowcount == 1
 
     async def reactivar(self, sistema_id: str, contacto: str) -> bool:
         """Reactiva solo un vínculo existente, sin alterar sus fechas ni crear otro."""

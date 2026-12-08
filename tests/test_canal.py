@@ -435,7 +435,10 @@ async def test_vinculo_revocado_en_el_sistema_se_desactiva(flujo):
     svc, salida, _, _, _ = flujo
     await svc.canal_vinculos.guardar("mock-a", "59855555555")  # vínculo local sin respaldo en el sistema
     await procesar(svc, "mock-a", salida, _msg("hola", "59855555555"))
-    assert salida.enviados == [] and not await svc.canal_vinculos.activo("mock-a", "59855555555")
+    assert not await svc.canal_vinculos.activo("mock-a", "59855555555")
+    await procesar(svc, "mock-a", salida, _msg("¿hola?", "59855555555"))
+    (aviso,) = [t for _, t in salida.enviados]  # un solo aviso: el segundo mensaje ya no tiene respuesta
+    assert "ya no está activo" in aviso
 
 
 async def test_vinculado_con_imagen_recibe_aviso(flujo):

@@ -130,10 +130,11 @@ Respuesta `200`, idéntica a `GET /asistente/token` (§1):
   `locale`) **más** `canal: "whatsapp"`. Mismas reglas de firma (RS256/EdDSA; nunca `alg: none`).
 - El `sub` es el del usuario vinculado: el asistente construye su identidad `(sistema_id, usuario_ref)` de ahí.
 - Actualiza `ultimo_uso` en cada emisión.
-- **Sin vínculo activo, vínculo caducado, revocado o usuario inactivo: `404`** (el asistente calla; no des pistas).
+- **Sin vínculo activo, vínculo caducado, revocado o usuario inactivo: `404`** (no des pistas del motivo).
   `403` si el token de canal es inválido. Límite de emisión por `wa_id` (p. ej. 30/min) → `429`.
 - Ojo: el asistente trata **cualquier `404` de `/token` como «número no vinculado»** y desactiva el vínculo de su
-  lado. No devuelvas `404` por una ruta mal montada ni por un fallo propio (para eso, `5xx`); los demás errores
+  lado. Si ese vínculo estaba activo, le envía al número **un solo aviso** («tu vínculo ya no está activo», con el
+  nombre del sistema y sin el motivo) para que vuelva a vincular; después calla. No devuelvas `404` por una ruta mal montada ni por un fallo propio (para eso, `5xx`); los demás errores
   (`403`, `429`, `5xx`, timeout) sólo hacen que el asistente calle ese mensaje, sin desactivar nada.
 - **Caducidad del vínculo**: 90 días desde `creado_en` (se renueva desde la web) o 30 días sin `ultimo_uso`. Pasado
   eso, `404` hasta que el usuario vuelva a vincular.

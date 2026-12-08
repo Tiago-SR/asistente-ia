@@ -2,7 +2,8 @@
 
 La identidad la decide el sistema anfitrión (`contrato/CANAL_WHATSAPP.md`): el asistente le pide un token por mensaje
 con el token de canal y valida ese JWT como cualquier otro. Sin vínculo, o ante cualquier rechazo del sistema, el
-número recibe silencio."""
+número recibe silencio. Única excepción: un vínculo que estaba activo y el sistema deja de reconocer (404) recibe
+un solo aviso para volver a vincular."""
 
 import asyncio
 import contextlib
@@ -49,6 +50,8 @@ _VINCULAR = re.compile(r"^\s*vincular\s+([A-Za-z0-9-]{4,40})\s*$", re.IGNORECASE
 _BOTON = re.compile(r"^(ok|no):([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}):([0-9a-f]{16})$")
 _OPCION = re.compile(r"^\s*([12])\s*$")  # 1 = confirmar, 2 = cancelar (canales sin botones)
 _CAMBIAR = re.compile(r"^\s*cambiar(?:\s+([A-Za-z]{2,8}))?\s*$", re.IGNORECASE)  # sesión con 2+ vínculos
+SIN_ACCESO = ("Tu vínculo con {} ya no está activo. Para seguir usándolo, generá un código nuevo desde el sistema "
+              "y envialo acá como te lo indica la pantalla.")
 VENCIDA = "Esa propuesta ya no está vigente. Pedímela de nuevo si todavía la querés."
 NO_CONFIRMADA = "No pude confirmar la acción. No se guardó nada."
 _NS = uuid.UUID("6f1f5f0e-7d52-4d0e-9c4f-2a1f0a7c9b11")
@@ -332,8 +335,9 @@ async def _vincular(svc: Servicios, sistema_id: str, canal: Canal, m: Entrante, 
 
 
 async def _identificar(svc: Servicios, sistema_id: str, contacto: str, extra: dict | None = None,
-                       scope: str = SCOPE_LECTURA) -> Usuario | None:
-    """El usuario del vínculo según el sistema anfitrión (token por mensaje), o None si no hay que seguir."""
+                       scope: str = SCOPE_LECTURA, *, avisar: Canal | None = None) -> Usuario | None:
+    """El usuario del vínculo según el sistema anfitrión (token por mensaje), o None si no hay que seguir.
+    Con `avisar`, el 404 que desactiva el vínculo se le cuenta al número (una vez: ya inactivo, silencio)."""
     try:
         t = await _pedir(svc, sistema_id, "/asistente/canal/token", {"wa_id": contacto, **(extra or {})})
         u = await svc.autenticador.validar(t["token"], scope, canal="whatsapp")
@@ -342,7 +346,10 @@ async def _identificar(svc: Servicios, sistema_id: str, contacto: str, extra: di
         (_traza().descartar if e.definitivo else _traza().error)(motivo, e.codigo)
         if e.definitivo:
             log.warning("canal %s: vínculo …%s desactivado (el sistema respondió 404)", sistema_id, contacto[-4:])
-            await svc.canal_vinculos.desactivar(sistema_id, contacto)
+            desactivado = await svc.canal_vinculos.desactivar(sistema_id, contacto)
+            sistema = svc.registro.obtener(sistema_id)
+            if desactivado and avisar is not None and sistema is not None:
+                await _como(avisar, "info").enviar_texto(contacto, SIN_ACCESO.format(sistema.nombre))
         return None
     except (TokenInvalido, KeyError, TypeError) as e:
         log.warning("canal %s: token de canal inválido (%s)", sistema_id, type(e).__name__)
@@ -439,7 +446,7 @@ async def _boton(svc: Servicios, sistema_id: str, canal: Canal, m: Entrante) -> 
         _traza().descartar(Motivo.BOTON_INVALIDO)
         return
     sistema = svc.registro.obtener(sistema_id)
-    u = await _identificar(svc, sistema_id, m.contacto)
+    u = await _identificar(svc, sistema_id, m.contacto, avisar=canal)
     if sistema is None or u is None:
         return
     await svc.canal_vinculos.tocar(sistema_id, m.contacto)  # el sistema lo cuenta como uso: el vínculo local también
@@ -452,7 +459,7 @@ async def _opcion_texto(svc: Servicios, sistema_id: str, canal: Canal, m: Entran
     if svc.acciones is None or not await _cupo(svc, sistema_id, m.contacto, "opcion", 10, 60, 200, 2000):
         return False
     sistema = svc.registro.obtener(sistema_id)
-    u = await _identificar(svc, sistema_id, m.contacto)
+    u = await _identificar(svc, sistema_id, m.contacto, avisar=canal)
     if sistema is None or u is None:
         return False
     pendientes = await svc.acciones.pendientes_de(sistema_id, u.usuario_ref, _conv_id(sistema_id, u, m.contacto))
@@ -533,7 +540,7 @@ async def _turno(svc: Servicios, sistema_id: str, canal: Canal, m: Entrante) -> 
         t.nota(Motivo.MENSAJE_LARGO)
         await info.enviar_texto(m.contacto, "El mensaje es demasiado largo.")
         return
-    u = await _identificar(svc, sistema_id, m.contacto)
+    u = await _identificar(svc, sistema_id, m.contacto, avisar=canal)
     if u is None:
         return
     previo = await svc.canal_vinculos.tocar(sistema_id, m.contacto)
